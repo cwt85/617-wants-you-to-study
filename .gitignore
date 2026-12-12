@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Node
+node_modules/
+dist/
+
+# 本機設定與金鑰
+.env
+.env.*
+!.env.example
+server/config.yaml
+
+# 執行時資料（含實驗室畫面與人臉，不得進版控）
+data/
+*.db
+*.sqlite
+*.sqlite3
+snapshots/
+
+# 影片、圖片與模型權重
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.jpg
+*.jpeg
+*.png
+*.pt
+*.ts
+*.onnx
+*.engine
+
+# 系統
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

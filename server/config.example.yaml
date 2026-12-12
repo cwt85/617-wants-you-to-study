@@ -1,0 +1,35 @@
+# 複製成 config.yaml 後修改，config.yaml 不進版控。
+
+source:
+  type: video              # video | webcam | mjpeg
+  path: path/to/video.mp4  # type=video
+  url: http://<pi>:<port>/stream.mjpg  # type=mjpeg
+
+analysis:
+  fps: 5
+  grace_seconds: 3
+
+behaviors:                 # 門檻秒數
+  B1_phone: 10
+  B2_sleep: 60
+  B3_lying: 60
+  B4_gamepad: 10
+  B5_idle_at_computer: 300
+
+vlm:
+  base_url: http://<vlm-host>/v1
+  model: <model-name>   # 金鑰 VLM_API_KEY 放在 .env
+  interval_seconds: 60
+
+alerts:
+  telegram:
+    enabled: false         # TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID 放在 .env
+  repeat_minutes: 5
+
+door_api:
+  enabled: false
+  base_url: http://<door>:<port>  # DOOR_ADMIN_USERNAME、DOOR_ADMIN_PASSWORD 放在 .env
+
+web:
+  host: 127.0.0.1
+  port: 8080
