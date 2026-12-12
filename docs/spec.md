@@ -88,15 +88,40 @@
 
 ## 3. 系統架構與技術
 
-### 3.1 兩端分工
+### 3.1 硬體
 
-- **Pi 硬體**：Raspberry Pi 3 Model B（4 核、906 MB RAM，可用約 370 MB）、Debian 13、鏡頭為 CSI 排線的 ov5647（Pi Camera v1，500 萬畫素，可用模式 640x480@58fps、1296x972@46fps、1920x1080@32fps）。
-- **樹莓派（Pi）端**：程式在 `pi/`，只用 Python 標準函式庫與 `rpicam-vid`，把鏡頭輸出成 MJPEG 串流（`/stream.mjpg`），以 systemd 服務執行，不動門禁的服務與 GPIO。
-- **伺服器端**：負責收串流、辨識、追蹤、行為判定、存事件、發警報和提供網頁。
-- **影像來源**：單一鏡頭，本機影片檔、本機 webcam 和 Pi 串流共用同一套介面。
-- **網路**：伺服器與 Pi 在同一個實驗室內網，由伺服器主動拉 Pi 的串流。
+| | 樹莓派端 | 伺服器端 |
+|---|---|---|
+| 機器 | Raspberry Pi 3 Model B | 實驗室虛擬機 |
+| 處理器 | 4 核 ARM | 6 vCPU（x86_64，支援 AVX2），無 GPU |
+| 記憶體 | 906 MB（與門禁共用，可用約 370 MB） | 7.8 GB |
+| 儲存 | 29 GB（與門禁共用） | 40 GB |
+| 系統 | Debian 13 | Ubuntu 24.04 |
+| 鏡頭 | CSI 排線 ov5647（Pi Camera v1，500 萬畫素）；可用模式 640x480@58fps、1296x972@46fps、1920x1080@32fps；沒有紅外線，關燈後拍不到 | |
 
-### 3.2 使用技術
+### 3.2 兩端分工
+
+- **樹莓派端**（`pi/`）：只把鏡頭輸出成 MJPEG 串流。只用 Python 標準函式庫與系統內建的 `rpicam-vid`，以 systemd 服務執行，不動門禁的服務與 GPIO。
+- **伺服器端**（`server/`）：拉串流、偵測、追蹤、行為判定、多模態描述、存事件、發警報、提供網頁、呼叫門禁開門。
+- **影像來源**：本機影片檔、本機 webcam 和 Pi 串流共用同一套介面，開發時不需要 Pi。
+
+### 3.3 通訊
+
+所有連線都由伺服器主動發起，Pi 不主動連任何地方。
+
+| 方向 | 協定 | 內容 |
+|---|---|---|
+| 伺服器 → Pi | HTTP `GET /stream.mjpg` | MJPEG 串流（`multipart/x-mixed-replace`），1296x972、每秒 5 張。斷線時伺服器每 5 秒重連一次 |
+| 伺服器 → Pi | HTTP `GET /snapshot.jpg` | 單張 JPEG，用來檢查鏡頭畫面 |
+| 伺服器 → 門禁 | HTTP `POST /login`（表單 `username`、`password`）取得 `admin_token` cookie，再 `POST /admin/door/unlock` | 開門；cookie 有效 8 小時，過期重新登入 |
+| 伺服器 → 多模態模型 | OpenAI 相容 `POST /v1/chat/completions` | 每 1 分鐘一張畫面（base64 JPEG），回傳 JSON |
+| 伺服器 → Telegram | Bot API `sendPhoto` | 警報截圖與描述 |
+| 使用者 → 伺服器 | HTTP（網頁與 API） | 只開在內網 |
+
+- Pi 與伺服器在同一個實驗室內網，串流走內網。
+- Pi 的串流埠號、門禁位址、多模態模型網址都寫在 `config.yaml`；帳密與金鑰放在 `.env`。
+
+### 3.4 使用技術
 
 - **模型**：
   - Ultralytics YOLO26（姿態估計、物件偵測、內建追蹤）與 YOLOE（偵測遊戲搖桿）。因用到 Ultralytics，整個倉庫採 AGPL-3.0 授權。
@@ -104,12 +129,12 @@
 - **後端**：Python 3.11、FastAPI、SQLAlchemy + SQLite、`pip` + `requirements.txt`、`requests`（發 Telegram）。
 - **前端**：React 19、TypeScript、Vite、Tailwind CSS，編譯後由 FastAPI 提供。
 
-### 3.3 執行與部署
+### 3.5 執行與部署
 
 - **開發環境**：支援 Windows 與 macOS，直接用 Python 執行，影像吃本機影片檔或 webcam。
 - **正式環境**：打包成 Docker 映像（`linux/amd64`），透過 Docker Compose 跑在實驗室伺服器上。
 
-### 3.4 目錄結構
+### 3.6 目錄結構
 
 ```text
 pi/                  樹莓派端
