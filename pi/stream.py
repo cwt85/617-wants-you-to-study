@@ -15,7 +15,7 @@
   因為這台 Pi 與門禁共用，記憶體與 CPU 都很有限。
 
 用法：
-    python3 stream.py --port 8081
+    python3 stream.py --host <tailscale-ip> --port 8081
 """
 
 from __future__ import annotations
@@ -210,7 +210,7 @@ def make_handler(camera: Camera):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="MJPEG 串流伺服器（rpicam-vid）")
-    parser.add_argument("--host", default="0.0.0.0", help="綁定位址（只想開給 Tailscale 可填 Tailscale IP）")
+    parser.add_argument("--host", required=True, help="綁定位址（Tailscale IP）")
     parser.add_argument("--port", type=int, default=8081)
     parser.add_argument("--width", type=int, default=1296)
     parser.add_argument("--height", type=int, default=972)

@@ -83,4 +83,3 @@ def test_api(setup):
     assert client.put("/api/config", json={"behaviors": {"B1_phone": -1}}).status_code == 400
     assert client.put("/api/config", json={"zones": {"entrance": [[0, 0], [2, 0], [1, 1]]}}).status_code == 400
     assert client.put("/api/config", json={"web": {"port": 1}}).status_code == 400
-    assert client.post("/api/door/unlock").status_code == 400  # 預設未啟用

@@ -134,7 +134,7 @@ INFO:     Uvicorn running on http://127.0.0.1:8080 (Press CTRL+C to quit)
 
 停止：在終端機按 `Ctrl+C`。
 
-想讓同網段或 Tailscale 上的其他電腦連進來，在 `config.yaml` 加上 `web: {host: 0.0.0.0}`（只限內網使用，系統沒有登入密碼）。
+想讓 Tailscale 上的其他電腦連進來，在 `config.yaml` 把 `web.host` 設成這台的 Tailscale IP（系統沒有登入密碼）。
 
 ### 5. 之後每次啟動
 

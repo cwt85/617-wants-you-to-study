@@ -1,4 +1,4 @@
-"""FastAPI 後端：即時串流、狀態、事件查詢、設定讀寫、門禁開門，並提供編譯後的前端。
+"""FastAPI 後端：即時串流、狀態、事件查詢、設定讀寫，並提供編譯後的前端。
 
 啟動（在 server/ 目錄）：
     python -m api            # 讀 config.yaml 的 web.host / web.port
@@ -23,7 +23,6 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 
 from config import SERVER_DIR, Config
-from vision.door import DoorClient
 from vision.events import EventStore
 from vision.pipeline import Pipeline
 
@@ -125,19 +124,6 @@ def create_app(cfg: Config | None = None, pipeline: Pipeline | None = None, auto
         new = cfg.update(patch)
         pipeline.apply_config(old, new)
         return new
-
-    # ---------- 門禁 ----------
-    @app.post("/api/door/unlock")
-    def door_unlock():
-        if not cfg.get("door_api.enabled"):
-            raise HTTPException(400, "門禁 API 未啟用（config.yaml 的 door_api.enabled）")
-        client = DoorClient(cfg.get("door_api.base_url"), Config.secret("DOOR_ADMIN_USERNAME"),
-                            Config.secret("DOOR_ADMIN_PASSWORD"))
-        try:
-            ok = client.unlock()
-        except Exception as exc:
-            raise HTTPException(502, f"門禁呼叫失敗：{exc}") from exc
-        return {"ok": ok}
 
     @app.get("/api/health")
     def health():

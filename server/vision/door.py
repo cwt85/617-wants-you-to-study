@@ -4,7 +4,7 @@
 再 POST /admin/door/unlock 開門。cookie 有效 8 小時，過期（或被拒絕）就重新登入。
 帳密從 .env 讀：DOOR_ADMIN_USERNAME、DOOR_ADMIN_PASSWORD。
 
-第一版只提供 API 呼叫能力（網頁有手動開門按鈕）；「成員靠近門口自動開門」屬於後續階段。
+給後續階段「成員靠近門口自動開門」使用。
 """
 
 from __future__ import annotations

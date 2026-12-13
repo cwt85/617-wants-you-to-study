@@ -52,6 +52,7 @@ vlm:
   interval_seconds: 60
   timeout_seconds: 60
   result_ttl_seconds: 150  # 多模態結果多久內算有效
+  enable_thinking: true    # 開啟較準（約 7 秒／張），關閉較快（約 4 秒／張）
 
 zones:
   # 入口區多邊形，座標用 0~1 的比例（左上角為 0,0）。空陣列 = 不啟用進出計數

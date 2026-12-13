@@ -84,7 +84,6 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
     }),
-  unlockDoor: () => request<{ ok: boolean }>("/api/door/unlock", { method: "POST" }),
 };
 
 export const snapshotUrl = (rel: string) => `/api/snapshots/${rel}`;

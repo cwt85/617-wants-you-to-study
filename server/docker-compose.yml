@@ -11,4 +11,4 @@ services:
       - ./config:/app/config           # 放 config.yaml（網頁設定頁會寫回這裡）
       - ./data:/app/data               # SQLite 與截圖，永久保留
     ports:
-      - "8080:8080"                    # 只開在內網；需要時改成 "<內網或 Tailscale IP>:8080:8080"
+      - "<tailscale-ip>:8080:8080"     # 只開在伺服器的 Tailscale IP

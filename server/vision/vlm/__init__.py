@@ -26,6 +26,9 @@ from ..types import Person
 
 log = logging.getLogger(__name__)
 
+# 實驗室的 API 會擋掉 Python 函式庫預設的 User-Agent
+USER_AGENT = "moli-vision/1.0"
+
 # 模型可以回的行為類別；B5/B6 依賴 idle_at_computer 與 computer_game
 ACTIVITIES = {
     "working": "在電腦前工作或讀書",
@@ -139,12 +142,13 @@ class VlmDescriber:
         if not ok:
             return {}
         b64 = base64.b64encode(jpg.tobytes()).decode()
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         body = {
             "model": self.cfg["model"],
             "temperature": 0.1,
+            "chat_template_kwargs": {"enable_thinking": bool(self.cfg.get("enable_thinking", True))},
             "messages": [
                 {
                     "role": "user",

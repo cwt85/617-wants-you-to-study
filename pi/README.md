@@ -23,16 +23,11 @@ rpicam-vid --list-cameras     # 應該列出 ov5647
 rpicam-still -o /tmp/test.jpg # 拍一張試試
 ```
 
-出現 `No cameras available!`：
-
-1. 關機後重新插緊 CSI 排線（Pi 3：金屬接點朝 HDMI 接頭、藍色面朝乙太網路孔）。
-2. 仍然不行，在 `/boot/firmware/config.txt` 把 `camera_auto_detect=1` 改成 `camera_auto_detect=0`，並加上 `dtoverlay=ov5647`，重新開機。
-
 ## 手動執行
 
 ```bash
-python3 stream.py --port 8081
-# 其他參數：--width 1296 --height 972 --fps 5 --quality 80 --idle 10 --host 0.0.0.0
+python3 stream.py --host <tailscale-ip> --port 8081
+# 其他參數：--width 1296 --height 972 --fps 5 --quality 80 --idle 10
 ```
 
 另一台電腦打開 `http://<pi>:8081/stream.mjpg` 就看得到畫面。
