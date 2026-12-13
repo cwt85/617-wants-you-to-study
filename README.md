@@ -64,6 +64,7 @@ pip install -r requirements.txt
 - `py -3.11` 找不到版本：先到 [python.org](https://www.python.org/downloads/) 安裝 3.11；有裝 [uv](https://docs.astral.sh/uv/) 的話，也可以用 `uv venv --python 3.11 .venv` 取代第二行，uv 會自動下載 3.11。
 - `Activate.ps1` 出現「已停用指令碼執行」：先執行一次 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`。
 - 啟用成功後，命令列開頭會出現 `(.venv)`。
+- 在沒有桌面環境的 Linux 伺服器上，`import cv2` 出現 `libGL.so.1` 錯誤時，換成 headless 版：`pip uninstall -y opencv-python && pip install --force-reinstall --no-deps opencv-python-headless`。
 
 ### 2. 編譯前端（第一次，以及前端程式有修改時）
 

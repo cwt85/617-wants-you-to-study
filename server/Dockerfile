@@ -11,14 +11,16 @@ RUN npm run build
 # 第二階段：Python 執行環境
 FROM python:3.11-slim
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
-# opencv 需要的系統函式庫；git 給 CLIP 套件安裝用
-RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 git \
+# git 給 CLIP 套件安裝用
+RUN apt-get update && apt-get install -y --no-install-recommends libglib2.0-0 git \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 # 先裝 CPU 版 torch，避免 pip 抓到好幾 GB 的 CUDA 版
 RUN pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 COPY requirements.txt ./
 RUN pip install -r requirements.txt
+# ultralytics 會帶入需要 libGL 的 opencv-python，換成不需要圖形函式庫的 headless 版
+RUN pip uninstall -y opencv-python && pip install --force-reinstall --no-deps opencv-python-headless
 # 建置時就把模型權重下載好（含 YOLOE 的文字編碼器），容器啟動不必連外
 RUN python -c "from ultralytics import YOLO, YOLOE; YOLO('yolo26n-pose.pt'); YOLO('yolo26n.pt'); m = YOLOE('yoloe-26s-seg.pt'); m.set_classes(['game controller'])"
 COPY . .
