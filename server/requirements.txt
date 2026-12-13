@@ -1,8 +1,11 @@
 ultralytics
 lap
+# YOLOE 用文字提示偵測搖桿時需要；沒先裝的話 ultralytics 會在執行期自動安裝
+clip @ git+https://github.com/ultralytics/CLIP.git
 opencv-python
 fastapi
 uvicorn[standard]
 sqlalchemy
 pyyaml
 requests
+python-dotenv

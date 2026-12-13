@@ -15,6 +15,8 @@ dist/
 .env.*
 !.env.example
 server/config.yaml
+server/config/
+*.yaml.tmp
 
 # 執行時資料（含實驗室畫面與人臉，不得進版控）
 data/
@@ -33,6 +35,8 @@ snapshots/
 *.png
 *.pt
 *.ts
+# 上面的 *.ts 是擋 TorchScript 權重（如 mobileclip2_b.ts），前端的 TypeScript 原始碼要放行
+!server/frontend/**/*.ts
 *.onnx
 *.engine
 

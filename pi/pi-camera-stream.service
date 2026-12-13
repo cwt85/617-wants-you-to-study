@@ -1,0 +1,22 @@
+# systemd 服務：開機自動啟動 MJPEG 串流，掛掉自動重啟。
+# 安裝方式見 pi/README.md。不動門禁的服務與 GPIO。
+[Unit]
+Description=MOLi camera MJPEG stream
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+Group=video
+# <tailscale-ip> 換成這台 Pi 的 Tailscale IP（tailscale ip -4）
+ExecStart=/usr/bin/python3 /opt/pi-camera-stream/stream.py --host <tailscale-ip> --port 8081
+Restart=always
+RestartSec=5
+# 與門禁共用的小機器：限制資源，避免影響門禁
+MemoryMax=150M
+CPUQuota=150%
+Nice=5
+
+[Install]
+WantedBy=multi-user.target
