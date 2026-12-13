@@ -1,0 +1,12 @@
+.venv/
+data/
+frontend/node_modules/
+frontend/dist/
+**/__pycache__/
+.pytest_cache/
+config.yaml
+.env
+*.pt
+*.ts
+!frontend/**/*.ts
+*.mp4

@@ -1,0 +1,14 @@
+# 正式環境：docker compose up -d
+services:
+  server:
+    build: .
+    platform: linux/amd64
+    restart: unless-stopped
+    env_file: .env                     # VLM_API_KEY、TELEGRAM_*、DOOR_ADMIN_*
+    environment:
+      CONFIG_PATH: /app/config/config.yaml
+    volumes:
+      - ./config:/app/config           # 放 config.yaml（網頁設定頁會寫回這裡）
+      - ./data:/app/data               # SQLite 與截圖，永久保留
+    ports:
+      - "8080:8080"                    # 只開在內網；需要時改成 "<內網或 Tailscale IP>:8080:8080"
