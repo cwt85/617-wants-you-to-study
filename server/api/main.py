@@ -1,0 +1,199 @@
+"""FastAPI 後端：即時串流、狀態、事件查詢、設定讀寫、門禁開門，並提供編譯後的前端。
+
+啟動（在 server/ 目錄）：
+    python -m api            # 讀 config.yaml 的 web.host / web.port
+    uvicorn api.main:app     # 或直接用 uvicorn
+
+只開在內網，不設登入（規格 2.6）。
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import anyio
+from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from config import SERVER_DIR, Config
+from vision.door import DoorClient
+from vision.events import EventStore
+from vision.pipeline import Pipeline
+
+log = logging.getLogger(__name__)
+FRONTEND_DIST = SERVER_DIR / "frontend" / "dist"
+
+# 設定頁不能改的區塊（改了也沒意義或有風險）
+READONLY_SECTIONS = {"data_dir", "web"}
+
+
+def create_app(cfg: Config | None = None, pipeline: Pipeline | None = None, autostart: bool = True) -> FastAPI:
+    """建立 app。測試時可以傳入假的 cfg / pipeline，並關掉 autostart。"""
+    cfg = cfg or Config()
+    store = pipeline.store if pipeline else EventStore(cfg.data_dir())
+    store.close_dangling()
+    pipeline = pipeline or Pipeline(cfg, store)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        if autostart and os.environ.get("NO_PIPELINE") != "1":
+            pipeline.start()
+        yield
+        pipeline.stop()
+        pipeline.notifier.shutdown()
+
+    app = FastAPI(title="617-wants-you-to-study", lifespan=lifespan)
+    app.state.cfg = cfg
+    app.state.store = store
+    app.state.pipeline = pipeline
+
+    # ---------- 即時畫面 ----------
+    @app.get("/api/stream.mjpg")
+    async def stream(request: Request):
+        """標註後的 MJPEG 串流，<img src="/api/stream.mjpg"> 就能看。"""
+        boundary = "frame"
+
+        async def gen():
+            seq = -1
+            while not await request.is_disconnected():
+                # wait_jpeg 會阻塞，放到 worker thread 裡等，不卡住事件迴圈
+                seq, jpg = await anyio.to_thread.run_sync(pipeline.wait_jpeg, seq, 2.0)
+                if jpg is None:
+                    continue
+                yield (
+                    f"--{boundary}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpg)}\r\n\r\n".encode()
+                    + jpg + b"\r\n"
+                )
+
+        return StreamingResponse(gen(), media_type=f"multipart/x-mixed-replace; boundary={boundary}")
+
+    @app.get("/api/snapshot.jpg")
+    def snapshot():
+        jpg = pipeline.latest_jpeg()
+        if jpg is None:
+            raise HTTPException(503, "還沒有畫面")
+        return Response(jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/state")
+    def state():
+        return pipeline.state()
+
+    # ---------- 事件 ----------
+    @app.get("/api/events")
+    def events(
+        limit: int = Query(50, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+        behavior: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ):
+        total, items = store.list_behaviors(limit=limit, offset=offset, behavior=behavior, since=since, until=until)
+        return {"total": total, "items": items}
+
+    @app.get("/api/zone-events")
+    def zone_events(limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0), since: datetime | None = None):
+        total, items = store.list_zone_events(limit=limit, offset=offset, since=since)
+        return {"total": total, "items": items}
+
+    @app.get("/api/snapshots/{rel:path}")
+    def get_snapshot(rel: str):
+        path = store.snapshot_path(rel)
+        if path is None:
+            raise HTTPException(404, "找不到截圖")
+        return FileResponse(path, media_type="image/jpeg")
+
+    # ---------- 設定 ----------
+    @app.get("/api/config")
+    def get_config():
+        return cfg.as_dict()
+
+    @app.put("/api/config")
+    def put_config(patch: dict[str, Any] = Body(...)):
+        """部分更新：只送要改的鍵。寫回 config.yaml 並立即套用。"""
+        bad = READONLY_SECTIONS & patch.keys()
+        if bad:
+            raise HTTPException(400, f"這些設定不能從網頁修改：{', '.join(sorted(bad))}")
+        _validate(patch)
+        old = cfg.as_dict()
+        new = cfg.update(patch)
+        pipeline.apply_config(old, new)
+        return new
+
+    # ---------- 門禁 ----------
+    @app.post("/api/door/unlock")
+    def door_unlock():
+        if not cfg.get("door_api.enabled"):
+            raise HTTPException(400, "門禁 API 未啟用（config.yaml 的 door_api.enabled）")
+        client = DoorClient(cfg.get("door_api.base_url"), Config.secret("DOOR_ADMIN_USERNAME"),
+                            Config.secret("DOOR_ADMIN_PASSWORD"))
+        try:
+            ok = client.unlock()
+        except Exception as exc:
+            raise HTTPException(502, f"門禁呼叫失敗：{exc}") from exc
+        return {"ok": ok}
+
+    @app.get("/api/health")
+    def health():
+        return {"ok": True, "time": time.time(), "pipeline_running": pipeline.running}
+
+    # ---------- 前端（編譯後的靜態檔） ----------
+    if FRONTEND_DIST.exists():
+        app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def spa(full_path: str):
+            # 單頁應用：非 API 路徑都回 index.html，讓前端路由處理
+            if full_path.startswith("api/"):
+                raise HTTPException(404)
+            file = (FRONTEND_DIST / full_path).resolve()
+            if full_path and file.is_file() and FRONTEND_DIST.resolve() in file.parents:
+                return FileResponse(file)
+            return FileResponse(FRONTEND_DIST / "index.html")
+    else:
+        @app.get("/", include_in_schema=False)
+        def no_frontend():
+            return JSONResponse({"message": "前端尚未編譯：cd frontend && npm install && npm run build",
+                                 "stream": "/api/stream.mjpg", "docs": "/docs"})
+
+    return app
+
+
+def _validate(patch: dict) -> None:
+    """擋掉明顯錯誤的值，避免存進去後分析程式出錯。"""
+    for key, value in (patch.get("behaviors") or {}).items():
+        if value is not None and (not isinstance(value, (int, float)) or value < 0):
+            raise HTTPException(400, f"behaviors.{key} 必須是非負數字或 null")
+    entrance = (patch.get("zones") or {}).get("entrance")
+    if entrance is not None:
+        if not isinstance(entrance, list) or (entrance and len(entrance) < 3):
+            raise HTTPException(400, "zones.entrance 需要至少 3 個點，或空陣列表示停用")
+        for pt in entrance:
+            if not (isinstance(pt, list) and len(pt) == 2 and all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in pt)):
+                raise HTTPException(400, "zones.entrance 每個點必須是 [x, y]，且介於 0~1")
+    analysis = patch.get("analysis") or {}
+    for key in ("fps", "grace_seconds", "track_lost_seconds"):
+        if key in analysis and (not isinstance(analysis[key], (int, float)) or analysis[key] <= 0):
+            raise HTTPException(400, f"analysis.{key} 必須是正數")
+
+
+def _lazy_app():
+    """給 `uvicorn api.main:app` 用。"""
+    os.chdir(SERVER_DIR)  # 同 __main__：模型權重與相對路徑以 server/ 為基準
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    return create_app()
+
+
+def __getattr__(name: str):
+    # 延遲建立 app：import api.main 本身不會開資料庫或載入模型（測試友善）
+    if name == "app":
+        global app
+        app = _lazy_app()
+        return app
+    raise AttributeError(name)
