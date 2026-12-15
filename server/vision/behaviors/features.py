@@ -34,6 +34,16 @@ class PersonFeatures:
     phone_near_hand: float = 0.0            # 手邊有手機的信心（0 = 沒有）
     gamepad_near_hands: float = 0.0         # 雙手間有搖桿的信心
     vlm_activity: str | None = None         # 多模態模型最近一次給的行為類別
+    vlm_age: float | None = None            # 那次結果距今幾秒
+    phone_candidate: bool = False           # 這張畫面看起來可能在滑手機（手邊有手機，或雙手靠攏在身前）
+    lying_candidate: bool = False           # 這張畫面看起來可能躺著（軀幹角度超過門檻）
+    phone_candidate_recent: bool = False    # 最近 candidate_window_seconds 內出現過滑手機候選
+    lying_candidate_recent: bool = False    # 最近 candidate_window_seconds 內出現過躺臥候選
+
+    @property
+    def needs_vlm_confirm(self) -> bool:
+        """有本地候選，要請多模態確認。"""
+        return self.phone_candidate_recent or self.lying_candidate_recent
 
 
 def _visible(kp: np.ndarray, idx: int) -> bool:
@@ -97,6 +107,20 @@ def compute_static(p: Person, objects: list[Box], rules: dict) -> PersonFeatures
         limit = rules.get("hands_near_chest_ratio", 1.2) * sw
         f.hands_near_chest = all(np.linalg.norm(kp[w, :2] - chest) < limit for w in (L_WRIST, R_WRIST))
 
+    # 躺臥候選
+    f.lying_candidate = f.torso_angle is not None and f.torso_angle > rules.get("lying_torso_degrees", 70)
+
+    # 滑手機的姿態候選：雙手靠攏、位在胸口到大腿之間。用軀幹長度當單位，側身時肩寬會失準
+    if shoulder_mid is not None and hip_mid is not None and _visible(kp, L_WRIST) and _visible(kp, R_WRIST):
+        torso = float(np.linalg.norm(hip_mid - shoulder_mid))
+        if torso > 1:
+            lw, rw = kp[L_WRIST, :2], kp[R_WRIST, :2]
+            hands = (lw + rw) / 2
+            chest = (shoulder_mid + hip_mid) / 2
+            together = np.linalg.norm(lw - rw) < rules.get("phone_hands_together_ratio", 0.8) * torso
+            in_front = np.linalg.norm(hands - chest) < rules.get("phone_hands_reach_ratio", 1.0) * torso
+            f.phone_candidate = bool(together and in_front)
+
     # 手邊的物件
     wrists = [kp[w, :2] for w in (L_WRIST, R_WRIST) if _visible(kp, w)]
     near = rules.get("object_near_hand_ratio", 1.0) * sw
@@ -110,6 +134,7 @@ def compute_static(p: Person, objects: list[Box], rules: dict) -> PersonFeatures
                 hit = x1 <= c[0] <= x2 and y1 <= c[1] <= (y1 + y2) / 2
             if hit:
                 f.phone_near_hand = max(f.phone_near_hand, box.conf)
+                f.phone_candidate = True
         elif box.label == "gamepad" and wrists:
             # 「雙手間」：搖桿靠近兩手腕的中點，或靠近任一手腕
             anchor = np.mean(wrists, axis=0)
@@ -125,15 +150,27 @@ class FeatureExtractor:
     def __init__(self, rules: dict):
         self.rules = rules
         self._history: dict[int, deque[tuple[float, np.ndarray]]] = {}
+        self._last_candidate: dict[tuple[int, str], float] = {}  # (編號, 種類) → 最後一次出現候選的時間
 
     def update_rules(self, rules: dict) -> None:
         self.rules = rules
 
-    def compute(self, p: Person, objects: list[Box], now: float, vlm_activity: str | None = None) -> PersonFeatures:
+    def compute(self, p: Person, objects: list[Box], now: float, vlm_activity: str | None = None,
+                vlm_time: float | None = None) -> PersonFeatures:
         f = compute_static(p, objects, self.rules)
         f.vlm_activity = vlm_activity
+        f.vlm_age = None if vlm_time is None else now - vlm_time
         f.motion = self._motion(p, now)
+        f.phone_candidate_recent = self._recent(p.number, "phone", f.phone_candidate, now)
+        f.lying_candidate_recent = self._recent(p.number, "lying", f.lying_candidate, now)
         return f
+
+    def _recent(self, number: int, kind: str, hit: bool, now: float) -> bool:
+        key = (number, kind)
+        if hit:
+            self._last_candidate[key] = now
+        last = self._last_candidate.get(key)
+        return last is not None and now - last <= self.rules.get("candidate_window_seconds", 10)
 
     def _motion(self, p: Person, now: float) -> float | None:
         window = self.rules.get("still_window_seconds", 5)
@@ -159,6 +196,9 @@ class FeatureExtractor:
         """清掉消失的人的歷史（numbers=None 全清）。"""
         if numbers is None:
             self._history.clear()
+            self._last_candidate.clear()
         else:
             for n in numbers:
                 self._history.pop(n, None)
+            for key in [k for k in self._last_candidate if k[0] in numbers]:
+                del self._last_candidate[key]

@@ -11,6 +11,7 @@ from config import Config
 from vision.events import EventStore
 from vision.pipeline import Pipeline
 from vision.types import Frame
+from vision.vlm import VlmResult
 
 
 class FakeDetector:
@@ -26,6 +27,31 @@ class FakeDetector:
         pass
 
 
+class FakeVlm:
+    """被要求確認之後，一律回「滑手機」（結果時間 = 送出的時間）。"""
+
+    enabled = True
+
+    def __init__(self):
+        self.urgent_calls = 0
+        self.answered_at = None
+
+    def maybe_submit(self, image, people, now, urgent=False):
+        if urgent:
+            self.urgent_calls += 1
+            self.answered_at = now
+        return urgent
+
+    def get(self, number, now):
+        return None if self.answered_at is None else VlmResult("phone", "低頭滑手機", self.answered_at)
+
+    def reset(self):
+        pass
+
+    def update_config(self, cfg):
+        pass
+
+
 @pytest.fixture
 def setup(tmp_path):
     cfg_path = tmp_path / "config.yaml"
@@ -33,6 +59,7 @@ def setup(tmp_path):
     cfg = Config(cfg_path)
     store = EventStore(cfg.data_dir())
     pipe = Pipeline(cfg, store, detector=FakeDetector())
+    pipe.vlm = FakeVlm()
     return cfg, store, pipe
 
 
@@ -57,6 +84,7 @@ def test_pipeline_triggers_and_records(setup):
     state = pipe.state()
     assert state["people"][0]["label"] == "#1"
     assert state["people"][0]["behaviors"]["B1"] >= 10
+    assert pipe.vlm.urgent_calls > 0  # 有候選時會要求立刻確認
 
 
 def test_api(setup):

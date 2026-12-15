@@ -201,15 +201,22 @@ class Pipeline:
             self.features.forget()
         self.faces.identify(frame.image, people)
 
-        # 3) 多模態（背景執行）
-        self.vlm.maybe_submit(frame.image, people, now)
+        # 3) 特徵（含本地候選與最近一次多模態結果）
+        feats = {}
+        for p in people:
+            r = self.vlm.get(p.number, now)
+            feats[p.number] = self.features.compute(
+                p, self._objects, now, r.activity if r else None, r.timestamp if r else None)
 
-        # 4) 行為判定與計時
+        # 4) 多模態（背景執行）：定時送；有人出現候選且還沒有夠新的確認時，立刻送
+        refresh = self.cfg.get("vlm.confirm_refresh_seconds", 20)
+        urgent = any(f.needs_vlm_confirm and (f.vlm_age is None or f.vlm_age > refresh) for f in feats.values())
+        self.vlm.maybe_submit(frame.image, people, now, urgent=urgent)
+
+        # 5) 行為判定與計時
         results: dict[int, dict[str, tuple[bool, float]]] = {}
         for p in people:
-            vlm_result = self.vlm.get(p.number, now)
-            f = self.features.compute(p, self._objects, now, vlm_result.activity if vlm_result else None)
-            results[p.number] = behaviors.evaluate_all(f, self.rules)
+            results[p.number] = behaviors.evaluate_all(feats[p.number], self.rules)
         timer_events = self.timer.step(now, results, self.thresholds)
 
         ongoing = self.timer.ongoing(now)
@@ -221,11 +228,11 @@ class Pipeline:
             self._handle_timer_event(ev, annotated, now, by_number.get(ev.episode.number))
         self._refresh_ongoing(now)
 
-        # 5) 進出計數與闖空門
+        # 6) 進出計數與闖空門
         self._handle_zones(people, gone, (w, h), now, annotated)
         self.features.forget({g.number for g in gone})
 
-        # 6) 發布給網頁
+        # 7) 發布給網頁
         self._publish(annotated, people, (w, h))
         return timer_events
 

@@ -14,25 +14,48 @@ def test_upright_triggers_nothing(rules):
     assert not any(active for active, _ in result.values())
 
 
-def test_b1_phone_posture(rules):
-    f = compute_static(person(phone_pose()), [], rules)
-    assert f.hands_near_chest
-    active, conf = b1_phone.evaluate(f, rules)
-    assert active and conf == 0.6
+def b1_at(fx, pose, now, vlm=None, vlm_time=None, objects=()):
+    f = fx.compute(person(pose), list(objects), now, vlm, vlm_time)
+    return f, b1_phone.evaluate(f, fx.rules)
+
+
+def test_b1_needs_candidate_and_vlm(rules):
+    fx = FeatureExtractor(rules)
+    f, (active, _) = b1_at(fx, phone_pose(), 0)
+    assert f.phone_candidate and f.needs_vlm_confirm
+    assert not active                                            # 只有本地候選，還沒確認
+    _, (active, conf) = b1_at(fx, phone_pose(), 6, "phone", 1)
+    assert active and conf == 0.75                                # 候選 + 多模態說 phone
 
 
 def test_b1_phone_detected_raises_confidence(rules):
+    fx = FeatureExtractor(rules)
     phone = Box((90, 140, 110, 160), 0.8, "phone")
-    f = compute_static(person(phone_pose()), [phone], rules)
-    active, conf = b1_phone.evaluate(f, rules)
-    assert active and conf == 0.9
+    f, (active, conf) = b1_at(fx, upright(), 0, "phone", 0, [phone] if False else [])
+    assert not active                                            # 沒有候選
+    f, (active, conf) = b1_at(fx, phone_pose(), 1, "phone", 0, [phone])
+    assert f.phone_near_hand > 0 and active and conf == 0.9
+
+
+def test_b1_vlm_alone_is_not_enough(rules):
+    fx = FeatureExtractor(rules)
+    f, (active, _) = b1_at(fx, upright(), 0, "phone", 0)
+    assert not f.phone_candidate and not active
+
+
+def test_b1_candidate_window_and_vlm_ttl(rules):
+    fx = FeatureExtractor(rules)
+    b1_at(fx, phone_pose(), 0)                                    # t=0 出現候選
+    assert b1_at(fx, upright(), 5, "phone", 3)[1][0]              # 10 秒內仍算數
+    assert not b1_at(fx, upright(), 15, "phone", 13)[1][0]        # 超過候選時窗
+    b1_at(fx, phone_pose(), 20)
+    assert not b1_at(fx, phone_pose(), 80, "phone", 20)[1][0]     # 確認結果過期（60 秒前）
 
 
 def test_b1_phone_far_from_hands_is_ignored(rules):
     phone = Box((500, 500, 520, 520), 0.8, "phone")
     f = compute_static(person(upright()), [phone], rules)
-    assert f.phone_near_hand == 0
-    assert not b1_phone.evaluate(f, rules)[0]
+    assert f.phone_near_hand == 0 and not f.phone_candidate
 
 
 def test_b2_sleep_requires_stillness(rules):
@@ -55,14 +78,23 @@ def test_b2_sleep_moving_is_not_sleep(rules):
     assert not b2_sleep.evaluate(f, rules)[0]
 
 
-def test_b3_lying(rules):
-    f = compute_static(person(lying_pose()), [], rules)
-    assert f.torso_angle > 80
+def test_b3_lying_needs_vlm(rules):
+    fx = FeatureExtractor(rules)
+    f = fx.compute(person(lying_pose()), [], 0)
+    assert f.torso_angle > 80 and f.lying_candidate
+    assert not b3_lying.evaluate(f, rules)[0]                     # 沒有多模態確認
+    f = fx.compute(person(lying_pose()), [], 5, "lying", 2)
     active, conf = b3_lying.evaluate(f, rules)
-    assert active and conf > 0.6
+    assert active and conf == 0.9
     # 躺著不動不應同時算成趴睡
     f.motion = 0.0
     assert not b2_sleep.evaluate(f, rules)[0]
+
+
+def test_b3_vlm_alone_is_not_enough(rules):
+    fx = FeatureExtractor(rules)
+    f = fx.compute(person(upright()), [], 0, "lying", 0)
+    assert not b3_lying.evaluate(f, rules)[0]
 
 
 def test_b4_gamepad_between_hands(rules):

@@ -16,7 +16,9 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = Config()
     app = create_app(cfg)
-    uvicorn.run(app, host=cfg.get("web.host", "127.0.0.1"), port=int(cfg.get("web.port", 8080)))
+    # 網頁開著串流時連線不會自己結束，停止時最多等 3 秒，避免舊程序一直留著
+    uvicorn.run(app, host=cfg.get("web.host", "127.0.0.1"), port=int(cfg.get("web.port", 8080)),
+                timeout_graceful_shutdown=3)
 
 
 if __name__ == "__main__":

@@ -112,11 +112,15 @@ class VlmDescriber:
     def enabled(self) -> bool:
         return bool(self.cfg.get("enabled"))
 
-    def maybe_submit(self, image: np.ndarray, people: list[Person], now: float) -> bool:
-        """時間到了且沒有進行中的請求就送出；回傳是否有送出。"""
+    def maybe_submit(self, image: np.ndarray, people: list[Person], now: float, urgent: bool = False) -> bool:
+        """時間到了且沒有進行中的請求就送出；回傳是否有送出。
+
+        urgent：有人出現行為候選、需要多模態確認，只要距離上次送出超過 confirm_min_gap_seconds 就送。
+        """
         if not self.enabled or not people:
             return False
-        if now - self._last_submit < self.cfg.get("interval_seconds", 60):
+        gap = self.cfg.get("confirm_min_gap_seconds", 10) if urgent else self.cfg.get("interval_seconds", 60)
+        if now - self._last_submit < gap:
             return False
         if not self._busy.acquire(blocking=False):
             return False  # 上一次還沒回來 → 跳過這一輪

@@ -26,8 +26,8 @@ models:
 
 analysis:
   fps: 5                   # 目標每秒分析張數，跑不到會自動降
-  grace_seconds: 3         # 行為中斷幾秒內算同一次事件
-  track_lost_seconds: 3    # 追蹤跟丟幾秒內找回沿用原編號
+  grace_seconds: 10        # 行為中斷幾秒內算同一次事件
+  track_lost_seconds: 10   # 追蹤跟丟幾秒內找回沿用原編號
 
 behaviors:                 # 門檻秒數
   B1_phone: 10
@@ -42,7 +42,11 @@ rules:                     # 姿態規則的細部參數（一般不用動）
   hands_near_chest_ratio: 1.2  # 雙手腕到胸口中心的距離 / 肩寬 小於此值算手在胸前
   still_motion_ratio: 0.04     # 關鍵點平均位移 / 框對角線 小於此值算幾乎不動
   still_window_seconds: 5
-  lying_torso_degrees: 60      # 軀幹與垂直線夾角大於此值算躺
+  lying_torso_degrees: 70      # 軀幹與垂直線夾角大於此值算躺臥候選
+  phone_hands_together_ratio: 0.8  # 兩手腕距離 / 軀幹長 小於此值算雙手靠攏
+  phone_hands_reach_ratio: 1.0     # 雙手中點到胸口距離 / 軀幹長 小於此值算在身前
+  candidate_window_seconds: 10     # B1、B3 的本地候選在多久內有出現過就算數
+  vlm_confirm_ttl_seconds: 45      # B1、B3 的多模態確認多久內有效
   object_near_hand_ratio: 1.0  # 手機／搖桿中心到手腕距離 / 肩寬 小於此值算在手邊
 
 vlm:
@@ -52,6 +56,8 @@ vlm:
   interval_seconds: 60
   timeout_seconds: 60
   result_ttl_seconds: 150  # 多模態結果多久內算有效
+  confirm_min_gap_seconds: 10  # 有 B1、B3 候選時立刻送確認，兩次至少間隔幾秒
+  confirm_refresh_seconds: 20  # 候選持續時，確認結果超過幾秒就再送一次
   enable_thinking: true    # 開啟較準（約 7 秒／張），關閉較快（約 4 秒／張）
 
 zones:
