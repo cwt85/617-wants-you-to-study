@@ -59,6 +59,11 @@ class EntranceCounter:
         self.count_in = 0
         self.count_out = 0
 
+    @property
+    def occupancy(self) -> int:
+        """場域人數 = 進場 − 離場；漏算時可能是負數。"""
+        return self.count_in - self.count_out
+
     def set_polygon(self, polygon: list[list[float]]) -> None:
         """polygon 是 0~1 的比例座標；少於 3 點代表不啟用。"""
         self.polygon = [(float(x), float(y)) for x, y in polygon] if len(polygon) >= 3 else []

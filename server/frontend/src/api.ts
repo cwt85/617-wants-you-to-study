@@ -18,6 +18,7 @@ export interface LiveState {
   behavior_names: Record<BehaviorCode, string>;
   thresholds: Partial<Record<BehaviorCode, number>>;
   counts_today: { in: number; out: number; intrusions: number };
+  occupancy: number; // 場域人數 = 今日進場 − 離場
   zone_enabled: boolean;
   vlm_enabled: boolean;
   telegram_enabled: boolean;

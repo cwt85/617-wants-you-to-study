@@ -58,8 +58,11 @@ export default function LivePage() {
       <aside className="space-y-3 sm:space-y-4">
         {state?.zone_enabled && (
           <div className="rounded-xl bg-white p-4 shadow-sm">
-            <h2 className="mb-2 font-semibold">今日進出</h2>
-            <div className="grid grid-cols-3 text-center">
+            <div className="mb-3 flex items-baseline justify-between">
+              <h2 className="font-semibold">場域人數</h2>
+              <span className={`text-4xl font-bold ${state.occupancy < 0 ? "text-rose-600" : ""}`}>{state.occupancy}</span>
+            </div>
+            <div className="grid grid-cols-3 border-t border-slate-100 pt-3 text-center">
               <div>
                 <div className="text-2xl font-bold">{state.counts_today.in}</div>
                 <div className="text-xs text-slate-500">進場</div>

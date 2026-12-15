@@ -65,3 +65,21 @@ def test_swipe_matches_entry(tmp_path):
     d.add_entry(ZoneEvent("in", 2, 101.0))  # 跟在後面進來，同一張卡只能抵一次
     result = d.check(120)
     assert [e.number for e in result] == [2]
+
+
+def test_right_edge_strip_occupancy():
+    """入口區設成畫面右側直條：從右邊進來 +1，往右邊出去 −1，可以是負數。"""
+    c = EntranceCounter([[0.85, 0.0], [1.0, 0.0], [1.0, 1.0], [0.85, 1.0]])
+    c.update([at(1, 950, 500)], [], SIZE, 0)                      # 從右邊進畫面
+    c.update([at(1, 600, 500)], [], SIZE, 1)                      # 往左走進室內
+    assert c.occupancy == 1
+
+    c.update([at(2, 400, 500)], [], SIZE, 2)                      # 原本就在室內的人
+    c.update([at(2, 950, 500)], [], SIZE, 3)                      # 走到右邊
+    c.update([], [Disappeared(2, (950, 500), 3)], SIZE, 6)        # 從右邊離開
+    assert c.occupancy == 0
+
+    c.update([at(3, 300, 500)], [], SIZE, 7)
+    c.update([at(3, 960, 500)], [], SIZE, 8)
+    c.update([], [Disappeared(3, (960, 500), 8)], SIZE, 11)
+    assert c.occupancy == -1

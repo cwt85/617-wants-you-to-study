@@ -61,6 +61,9 @@ class Pipeline:
         self.vlm = VlmDescriber(cfg.get("vlm"), Config.secret("VLM_API_KEY"))
         self.faces = FaceIdentifier()
         self.counter = EntranceCounter(cfg.get("zones.entrance"))
+        # 重新啟動後接續今天的進出數，畫面上的場域人數才不會歸零
+        today = self.store.zone_counts(self._midnight())
+        self.counter.count_in, self.counter.count_out = today["in"], today["out"]
         self.intrusion = IntrusionDetector(
             create_swipe_source(cfg.get("zones.swipe_source"), cfg.data_dir().parent),
             cfg.get("zones.swipe_window_before_seconds", 60),
@@ -333,7 +336,7 @@ class Pipeline:
 
         info = f"{self._fps:.1f} fps  people {len(people)}"
         if self.counter.enabled:
-            info += f"  in {self.counter.count_in} out {self.counter.count_out}"
+            info += f"  in {self.counter.count_in} out {self.counter.count_out}  room {self.counter.occupancy}"
         cv2.putText(out, info, (10, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4)
         cv2.putText(out, info, (10, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
         return out
@@ -370,9 +373,12 @@ class Pipeline:
         with self._jpeg_cond:
             return self._jpeg
 
-    def state(self) -> dict:
+    def _midnight(self) -> datetime:
         tz = ZoneInfo(self.cfg.get("timezone", "Asia/Taipei"))
-        midnight = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
+        return datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
+
+    def state(self) -> dict:
+        midnight = self._midnight()
         with self._state_lock:
             people = list(self._people)
             size = self._frame_size
@@ -384,7 +390,8 @@ class Pipeline:
             "people": people,
             "behavior_names": behaviors.NAMES,
             "thresholds": self.thresholds,
-            "counts_today": self.store.zone_counts(midnight),
+            "counts_today": (counts := self.store.zone_counts(midnight)),
+            "occupancy": counts["in"] - counts["out"],  # 場域人數，計錯時可能是負數
             "zone_enabled": self.counter.enabled,
             "vlm_enabled": self.vlm.enabled,
             "telegram_enabled": self.notifier.enabled,
