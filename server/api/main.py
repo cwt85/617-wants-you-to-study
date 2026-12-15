@@ -4,7 +4,7 @@
     python -m api            # 讀 config.yaml 的 web.host / web.port
     uvicorn api.main:app     # 或直接用 uvicorn
 
-只開在內網，不設登入（規格 2.6）。
+需要登入：密碼放在 .env 的 WEB_PASSWORD（規格 2.6）。
 """
 
 from __future__ import annotations
@@ -19,9 +19,11 @@ from typing import Any
 
 import anyio
 from fastapi import Body, FastAPI, HTTPException, Query, Request
+from pydantic import BaseModel
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from api.auth import COOKIE, SESSION_TTL, Auth
 from config import SERVER_DIR, Config
 from vision.events import EventStore
 from vision.pipeline import Pipeline
@@ -33,9 +35,15 @@ FRONTEND_DIST = SERVER_DIR / "frontend" / "dist"
 READONLY_SECTIONS = {"data_dir", "web"}
 
 
-def create_app(cfg: Config | None = None, pipeline: Pipeline | None = None, autostart: bool = True) -> FastAPI:
-    """建立 app。測試時可以傳入假的 cfg / pipeline，並關掉 autostart。"""
+class LoginBody(BaseModel):
+    password: str
+
+
+def create_app(cfg: Config | None = None, pipeline: Pipeline | None = None, autostart: bool = True,
+               password: str | None = None) -> FastAPI:
+    """建立 app。測試時可以傳入假的 cfg / pipeline / password，並關掉 autostart。"""
     cfg = cfg or Config()
+    auth = Auth(password if password is not None else (Config.secret("WEB_PASSWORD") or ""))
     store = pipeline.store if pipeline else EventStore(cfg.data_dir())
     store.close_dangling()
     pipeline = pipeline or Pipeline(cfg, store)
@@ -52,6 +60,29 @@ def create_app(cfg: Config | None = None, pipeline: Pipeline | None = None, auto
     app.state.cfg = cfg
     app.state.store = store
     app.state.pipeline = pipeline
+    app.middleware("http")(auth.middleware)
+
+    # ---------- 登入 ----------
+    @app.get("/api/session")
+    def session(request: Request):
+        return {"authenticated": auth.is_authenticated(request)}
+
+    @app.post("/api/login")
+    def login(body: LoginBody, request: Request):
+        ip = request.client.host if request.client else "unknown"
+        if auth.locked(ip):
+            raise HTTPException(429, "錯誤次數太多，請 10 分鐘後再試")
+        if not auth.check_password(ip, body.password):
+            raise HTTPException(401, "密碼錯誤")
+        resp = JSONResponse({"authenticated": True})
+        resp.set_cookie(COOKIE, auth.issue(), max_age=SESSION_TTL, httponly=True, samesite="lax")
+        return resp
+
+    @app.post("/api/logout")
+    def logout():
+        resp = JSONResponse({"authenticated": False})
+        resp.delete_cookie(COOKIE)
+        return resp
 
     # ---------- 即時畫面 ----------
     @app.get("/api/stream.mjpg")

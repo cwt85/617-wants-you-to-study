@@ -59,8 +59,14 @@ export interface Page<T> {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type AppConfig = Record<string, any>;
 
+// 任何請求回 401 就通知 App 切回登入頁
+export const UNAUTHORIZED_EVENT = "moli:unauthorized";
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
+  if (res.status === 401 && url !== "/api/login") {
+    window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+  }
   if (!res.ok) {
     // FastAPI 的錯誤格式是 {"detail": "..."}
     const body = await res.json().catch(() => ({}));
@@ -69,7 +75,16 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+const postJson = (body: unknown): RequestInit => ({
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
+
 export const api = {
+  session: () => request<{ authenticated: boolean }>("/api/session"),
+  login: (password: string) => request<{ authenticated: boolean }>("/api/login", postJson({ password })),
+  logout: () => request<{ authenticated: boolean }>("/api/logout", { method: "POST" }),
   state: () => request<LiveState>("/api/state"),
   events: (params: { limit?: number; offset?: number; behavior?: string }) => {
     const q = new URLSearchParams();

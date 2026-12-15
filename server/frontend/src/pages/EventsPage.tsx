@@ -22,7 +22,7 @@ export default function EventsPage() {
           <button
             key={k}
             onClick={() => setKind(k)}
-            className={`rounded px-3 py-1.5 text-sm ${kind === k ? "bg-slate-900 text-white" : "bg-white shadow"}`}
+            className={`flex-1 rounded-lg px-3 py-2 text-sm sm:flex-none ${kind === k ? "bg-slate-900 text-white" : "bg-white shadow-sm"}`}
           >
             {k === "behavior" ? "行為事件" : "進出紀錄"}
           </button>
@@ -38,13 +38,13 @@ function Pager({ page, total, onChange }: { page: number; total: number; onChang
   return (
     <div className="flex items-center justify-end gap-2 text-sm">
       <span className="text-slate-500">共 {total} 筆</span>
-      <button disabled={page === 0} onClick={() => onChange(page - 1)} className="rounded bg-white px-2 py-1 shadow disabled:opacity-40">
+      <button disabled={page === 0} onClick={() => onChange(page - 1)} className="rounded-lg bg-white px-3 py-1.5 shadow-sm disabled:opacity-40">
         上一頁
       </button>
       <span>
         {page + 1} / {pages}
       </span>
-      <button disabled={page + 1 >= pages} onClick={() => onChange(page + 1)} className="rounded bg-white px-2 py-1 shadow disabled:opacity-40">
+      <button disabled={page + 1 >= pages} onClick={() => onChange(page + 1)} className="rounded-lg bg-white px-3 py-1.5 shadow-sm disabled:opacity-40">
         下一頁
       </button>
     </div>
@@ -72,7 +72,7 @@ function BehaviorEvents() {
             setBehavior(e.target.value);
             setPage(0);
           }}
-          className="rounded border border-slate-300 bg-white px-2 py-1 text-sm"
+          className="flex-1 rounded-lg border border-slate-300 bg-white px-2 py-2 text-sm sm:flex-none"
         >
           <option value="">全部</option>
           {Object.entries(NAMES).map(([code, name]) => (
@@ -83,7 +83,34 @@ function BehaviorEvents() {
         </select>
       </div>
       {error && <p className="text-rose-600">{error}</p>}
-      <div className="overflow-x-auto rounded-lg bg-white shadow">
+      {/* 手機：卡片列表 */}
+      <ul className="space-y-2 sm:hidden">
+        {data?.items.map((e) => (
+          <li key={e.id} className="flex gap-3 rounded-xl bg-white p-3 shadow-sm">
+            {e.snapshot && (
+              <img
+                src={snapshotUrl(e.snapshot)}
+                alt="警報截圖"
+                loading="lazy"
+                onClick={() => setPreview(snapshotUrl(e.snapshot!))}
+                className="h-20 w-28 shrink-0 rounded-lg object-cover"
+              />
+            )}
+            <div className="min-w-0 space-y-0.5 text-sm">
+              <div className="font-semibold">
+                {e.person_name ?? `#${e.person_no}`} · {NAMES[e.behavior]}
+              </div>
+              <div className="text-slate-500">
+                {formatTime(e.started_at)} · {formatDuration(e.duration_s)}
+                {e.ended_at === null && <span className="ml-1 rounded bg-rose-100 px-1 text-xs text-rose-700">進行中</span>}
+              </div>
+              {e.description && <div className="text-slate-600">{e.description}</div>}
+            </div>
+          </li>
+        ))}
+        {data?.items.length === 0 && <li className="rounded-xl bg-white p-6 text-center text-sm text-slate-400">還沒有事件</li>}
+      </ul>
+      <div className="hidden overflow-x-auto rounded-xl bg-white shadow-sm sm:block">
         <table className="w-full text-left text-sm">
           <thead className="bg-slate-50 text-slate-500">
             <tr>
@@ -151,7 +178,28 @@ function ZoneEvents() {
   return (
     <div className="space-y-3">
       {error && <p className="text-rose-600">{error}</p>}
-      <div className="overflow-x-auto rounded-lg bg-white shadow">
+      <ul className="space-y-2 sm:hidden">
+        {data?.items.map((e) => (
+          <li key={e.id} className="flex items-center justify-between rounded-xl bg-white p-3 text-sm shadow-sm">
+            <div>
+              <div className="font-semibold">
+                {e.person_name ?? `#${e.person_no}`} · {e.direction === "in" ? "進場" : "離場"}
+                {e.intrusion && <span className="ml-1 text-rose-600">無刷卡紀錄</span>}
+              </div>
+              <div className="text-slate-500">{formatTime(e.at)}</div>
+            </div>
+            {e.snapshot && (
+              <a href={snapshotUrl(e.snapshot)} target="_blank" rel="noreferrer" className="text-sky-600 underline">
+                截圖
+              </a>
+            )}
+          </li>
+        ))}
+        {data?.items.length === 0 && (
+          <li className="rounded-xl bg-white p-6 text-center text-sm text-slate-400">還沒有進出紀錄（需先在設定頁畫入口區）</li>
+        )}
+      </ul>
+      <div className="hidden overflow-x-auto rounded-xl bg-white shadow-sm sm:block">
         <table className="w-full text-left text-sm">
           <thead className="bg-slate-50 text-slate-500">
             <tr>

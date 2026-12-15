@@ -13,7 +13,7 @@ const BEHAVIOR_FIELDS: [string, string][] = [
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <section className="rounded-lg bg-white p-4 shadow">
+    <section className="rounded-xl bg-white p-4 shadow-sm">
       <h2 className="mb-3 font-semibold">{title}</h2>
       <div className="space-y-3">{children}</div>
     </section>
@@ -25,7 +25,7 @@ function NumberField({ label, value, onChange, unit, step = 1 }: {
 }) {
   return (
     <label className="flex items-center gap-2 text-sm">
-      <span className="w-44 shrink-0">{label}</span>
+      <span className="w-28 shrink-0 sm:w-44">{label}</span>
       <input
         type="number"
         min={0}
@@ -33,7 +33,7 @@ function NumberField({ label, value, onChange, unit, step = 1 }: {
         value={value ?? ""}
         placeholder="停用"
         onChange={(e) => onChange(e.target.value === "" ? null : Number(e.target.value))}
-        className="w-28 rounded border border-slate-300 px-2 py-1"
+        className="w-24 rounded-lg border border-slate-300 px-2 py-1.5 sm:w-28"
       />
       {unit && <span className="text-slate-500">{unit}</span>}
     </label>
@@ -42,8 +42,8 @@ function NumberField({ label, value, onChange, unit, step = 1 }: {
 
 function Toggle({ label, value, onChange }: { label: string; value: boolean; onChange: (v: boolean) => void }) {
   return (
-    <label className="flex items-center gap-2 text-sm">
-      <input type="checkbox" checked={value} onChange={(e) => onChange(e.target.checked)} />
+    <label className="flex items-center gap-2 py-1 text-sm">
+      <input type="checkbox" className="h-4 w-4" checked={value} onChange={(e) => onChange(e.target.checked)} />
       {label}
     </label>
   );
@@ -109,19 +109,19 @@ export default function SettingsPage() {
           <Toggle label="啟用（B5、B6 與警報描述需要）" value={!!cfg.vlm?.enabled} onChange={(v) => set(["vlm", "enabled"], v)} />
           <NumberField label="送出間隔" unit="秒" value={cfg.vlm?.interval_seconds} onChange={(v) => set(["vlm", "interval_seconds"], v)} />
           <label className="flex items-center gap-2 text-sm">
-            <span className="w-44 shrink-0">API 網址</span>
-            <input value={cfg.vlm?.base_url ?? ""} onChange={(e) => set(["vlm", "base_url"], e.target.value)} className="flex-1 rounded border border-slate-300 px-2 py-1" />
+            <span className="w-28 shrink-0 sm:w-44">API 網址</span>
+            <input value={cfg.vlm?.base_url ?? ""} onChange={(e) => set(["vlm", "base_url"], e.target.value)} className="min-w-0 flex-1 rounded-lg border border-slate-300 px-2 py-1.5" />
           </label>
           <label className="flex items-center gap-2 text-sm">
-            <span className="w-44 shrink-0">模型名稱</span>
-            <input value={cfg.vlm?.model ?? ""} onChange={(e) => set(["vlm", "model"], e.target.value)} className="flex-1 rounded border border-slate-300 px-2 py-1" />
+            <span className="w-28 shrink-0 sm:w-44">模型名稱</span>
+            <input value={cfg.vlm?.model ?? ""} onChange={(e) => set(["vlm", "model"], e.target.value)} className="min-w-0 flex-1 rounded-lg border border-slate-300 px-2 py-1.5" />
           </label>
         </Section>
 
         <Section title="影像來源（修改後會重新啟動分析）">
           <label className="flex items-center gap-2 text-sm">
-            <span className="w-44 shrink-0">類型</span>
-            <select value={cfg.source?.type} onChange={(e) => set(["source", "type"], e.target.value)} className="rounded border border-slate-300 px-2 py-1">
+            <span className="w-28 shrink-0 sm:w-44">類型</span>
+            <select value={cfg.source?.type} onChange={(e) => set(["source", "type"], e.target.value)} className="rounded-lg border border-slate-300 px-2 py-1.5">
               <option value="video">影片檔</option>
               <option value="webcam">Webcam</option>
               <option value="mjpeg">樹莓派串流</option>
@@ -129,8 +129,8 @@ export default function SettingsPage() {
           </label>
           {cfg.source?.type === "video" && (
             <label className="flex items-center gap-2 text-sm">
-              <span className="w-44 shrink-0">影片路徑</span>
-              <input value={cfg.source?.path ?? ""} onChange={(e) => set(["source", "path"], e.target.value)} className="flex-1 rounded border border-slate-300 px-2 py-1" />
+              <span className="w-28 shrink-0 sm:w-44">影片路徑</span>
+              <input value={cfg.source?.path ?? ""} onChange={(e) => set(["source", "path"], e.target.value)} className="min-w-0 flex-1 rounded-lg border border-slate-300 px-2 py-1.5" />
             </label>
           )}
           {cfg.source?.type === "webcam" && (
@@ -138,8 +138,8 @@ export default function SettingsPage() {
           )}
           {cfg.source?.type === "mjpeg" && (
             <label className="flex items-center gap-2 text-sm">
-              <span className="w-44 shrink-0">串流網址</span>
-              <input value={cfg.source?.url ?? ""} onChange={(e) => set(["source", "url"], e.target.value)} className="flex-1 rounded border border-slate-300 px-2 py-1" />
+              <span className="w-28 shrink-0 sm:w-44">串流網址</span>
+              <input value={cfg.source?.url ?? ""} onChange={(e) => set(["source", "url"], e.target.value)} className="min-w-0 flex-1 rounded-lg border border-slate-300 px-2 py-1.5" />
             </label>
           )}
         </Section>
@@ -154,8 +154,8 @@ export default function SettingsPage() {
         <p className="text-sm text-slate-500">人臉自動歸人屬於第二階段，完成後可在這裡幫代號取名或刪除。</p>
       </Section>
 
-      <div className="sticky bottom-0 flex items-center gap-3 border-t border-slate-200 bg-slate-100 py-3">
-        <button onClick={save} disabled={saving} className="rounded bg-slate-900 px-4 py-2 text-white disabled:opacity-50">
+      <div className="sticky bottom-11 flex items-center gap-3 border-t border-slate-200 bg-slate-100 py-3 sm:bottom-0">
+        <button onClick={save} disabled={saving} className="rounded-lg bg-slate-900 px-5 py-2 text-white disabled:opacity-50">
           {saving ? "儲存中…" : "儲存"}
         </button>
         {message && <span className={message.ok ? "text-emerald-700" : "text-rose-600"}>{message.text}</span>}
@@ -182,7 +182,7 @@ function ZoneEditor({ points, onChange }: { points: number[][]; onChange: (pts: 
     <div className="space-y-2">
       <div className="relative inline-block cursor-crosshair select-none" onClick={onClick}>
         {failed ? (
-          <div className="flex h-60 w-96 items-center justify-center bg-slate-200 text-sm text-slate-500">還沒有畫面（分析尚未開始）</div>
+          <div className="flex h-60 w-full max-w-96 items-center justify-center bg-slate-200 text-sm text-slate-500">還沒有畫面（分析尚未開始）</div>
         ) : (
           <img ref={imgRef} src={src} onError={() => setFailed(true)} alt="目前畫面" className="block max-h-[60vh] max-w-full" draggable={false} />
         )}
@@ -199,11 +199,11 @@ function ZoneEditor({ points, onChange }: { points: number[][]; onChange: (pts: 
           <span key={i} className="pointer-events-none absolute h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-orange-500" style={{ left: `${x * 100}%`, top: `${y * 100}%` }} />
         ))}
       </div>
-      <div className="flex gap-2 text-sm">
-        <button onClick={() => onChange(points.slice(0, -1))} className="rounded bg-white px-3 py-1 shadow">復原一點</button>
-        <button onClick={() => onChange([])} className="rounded bg-white px-3 py-1 shadow">清除（停用進出計數）</button>
-        <button onClick={() => { setFailed(false); setSrc(`/api/snapshot.jpg?t=${Date.now()}`); }} className="rounded bg-white px-3 py-1 shadow">重新擷取畫面</button>
-        <span className="self-center text-slate-500">
+      <div className="flex flex-wrap gap-2 text-sm">
+        <button onClick={() => onChange(points.slice(0, -1))} className="rounded-lg bg-white px-3 py-1.5 shadow-sm">復原一點</button>
+        <button onClick={() => onChange([])} className="rounded-lg bg-white px-3 py-1.5 shadow-sm">清除（停用進出計數）</button>
+        <button onClick={() => { setFailed(false); setSrc(`/api/snapshot.jpg?t=${Date.now()}`); }} className="rounded-lg bg-white px-3 py-1.5 shadow-sm">重新擷取畫面</button>
+        <span className="w-full text-slate-500 sm:w-auto sm:self-center">
           {points.length === 0 ? "未設定" : points.length < 3 ? `已點 ${points.length} 點，至少需要 3 點` : `${points.length} 個頂點`}
         </span>
       </div>

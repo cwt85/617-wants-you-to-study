@@ -62,7 +62,8 @@ def test_pipeline_triggers_and_records(setup):
 def test_api(setup):
     cfg, store, pipe = setup
     feed(pipe, 12)
-    client = TestClient(create_app(cfg, pipe, autostart=False))
+    client = TestClient(create_app(cfg, pipe, autostart=False, password="pw"))
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
 
     data = client.get("/api/events").json()
     assert data["total"] == 1
@@ -83,3 +84,39 @@ def test_api(setup):
     assert client.put("/api/config", json={"behaviors": {"B1_phone": -1}}).status_code == 400
     assert client.put("/api/config", json={"zones": {"entrance": [[0, 0], [2, 0], [1, 1]]}}).status_code == 400
     assert client.put("/api/config", json={"web": {"port": 1}}).status_code == 400
+
+
+def test_auth(setup):
+    cfg, store, pipe = setup
+    client = TestClient(create_app(cfg, pipe, autostart=False, password="pw"))
+
+    assert client.get("/api/session").json() == {"authenticated": False}
+    for path in ("/api/state", "/api/events", "/api/config", "/api/snapshot.jpg", "/api/stream.mjpg", "/openapi.json"):
+        assert client.get(path).status_code == 401, path
+    assert client.put("/api/config", json={"behaviors": {"B1_phone": 20}}).status_code == 401
+
+    assert client.post("/api/login", json={"password": "wrong"}).status_code == 401
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+    assert client.get("/api/session").json() == {"authenticated": True}
+    assert client.get("/api/state").status_code == 200
+
+    client.post("/api/logout")
+    assert client.get("/api/state").status_code == 401
+
+    # 偽造的 cookie 無效
+    client.cookies.set("moli_session", "1800000000.deadbeef")
+    assert client.get("/api/state").status_code == 401
+
+
+def test_auth_lockout(setup):
+    cfg, store, pipe = setup
+    client = TestClient(create_app(cfg, pipe, autostart=False, password="pw"))
+    for _ in range(10):
+        assert client.post("/api/login", json={"password": "wrong"}).status_code == 401
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 429
+
+
+def test_requires_password(setup):
+    cfg, store, pipe = setup
+    with pytest.raises(RuntimeError):
+        create_app(cfg, pipe, autostart=False, password="")

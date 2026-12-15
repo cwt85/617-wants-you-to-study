@@ -1,42 +1,63 @@
 // 即時畫面：後端已經把框、編號、行為秒數畫在影像上（MJPEG），旁邊再用文字列出中文行為名稱
+import { useState } from "react";
 import { api, formatDuration, type BehaviorCode } from "../api";
 import { usePolling } from "../usePolling";
 
 function Badge({ ok, label }: { ok: boolean | null; label: string }) {
-  const color = ok === null ? "bg-slate-200 text-slate-600" : ok ? "bg-emerald-100 text-emerald-700" : "bg-rose-100 text-rose-700";
-  return <span className={`rounded px-2 py-0.5 text-xs ${color}`}>{label}</span>;
+  const color =
+    ok === null ? "bg-slate-100 text-slate-500 ring-slate-200" : ok ? "bg-emerald-50 text-emerald-700 ring-emerald-200" : "bg-rose-50 text-rose-700 ring-rose-200";
+  return <span className={`rounded-full px-2.5 py-0.5 text-xs ring-1 ring-inset ${color}`}>{label}</span>;
+}
+
+// 串流斷掉（例如伺服器重新啟動）時，過幾秒換一個網址重連
+function LiveStream() {
+  const [src, setSrc] = useState(() => `/api/stream.mjpg?t=${Date.now()}`);
+  const [broken, setBroken] = useState(false);
+  const retry = () => {
+    setBroken(true);
+    setTimeout(() => {
+      setBroken(false);
+      setSrc(`/api/stream.mjpg?t=${Date.now()}`);
+    }, 3000);
+  };
+  return (
+    <section className="relative overflow-hidden rounded-xl bg-black shadow">
+      {/* 瀏覽器原生支援 multipart MJPEG，直接用 <img> 就能播放 */}
+      <div className="absolute inset-0 flex items-center justify-center text-sm text-slate-500">等待畫面…</div>
+      <img src={src} onError={retry} alt="即時標註畫面" className="relative mx-auto block aspect-[4/3] max-h-[75vh] w-full object-contain" />
+      {broken && (
+        <div className="absolute inset-0 flex items-center justify-center text-sm text-slate-300">串流中斷，重新連線中…</div>
+      )}
+    </section>
+  );
 }
 
 export default function LivePage() {
   const { data: state, error } = usePolling(api.state, 1000);
 
   return (
-    <div className="grid gap-4 lg:grid-cols-[1fr_320px]">
-      <section className="overflow-hidden rounded-lg bg-black shadow">
-        {/* 瀏覽器原生支援 multipart MJPEG，直接用 <img> 就能播放 */}
-        <img src="/api/stream.mjpg" alt="即時標註畫面" className="mx-auto block max-h-[75vh] w-full object-contain" />
-      </section>
-
-      <aside className="space-y-4">
-        <div className="rounded-lg bg-white p-4 shadow">
-          <h2 className="mb-2 font-semibold">系統狀態</h2>
-          {error && <p className="text-sm text-rose-600">連不上後端：{error}</p>}
+    <div className="grid gap-3 sm:gap-4 lg:grid-cols-[1fr_320px]">
+      <div className="space-y-3">
+        <LiveStream />
+        {/* 狀態列：手機上放在畫面正下方，一眼看完 */}
+        <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-white px-3 py-2.5 shadow-sm">
+          {error && <span className="text-sm text-rose-600">連不上後端：{error}</span>}
           {state && (
-            <div className="space-y-2 text-sm">
-              <div className="flex flex-wrap gap-1">
-                <Badge ok={state.running} label={state.running ? "分析中" : "已停止"} />
-                <Badge ok={state.source_connected} label={`來源：${state.source_type}`} />
-                <Badge ok={state.vlm_enabled} label="多模態" />
-                <Badge ok={state.telegram_enabled} label="Telegram" />
-              </div>
-              <p>分析速度：{state.fps.toFixed(1)} 張／秒</p>
-              {state.error && <p className="break-all text-rose-600">{state.error}</p>}
-            </div>
+            <>
+              <Badge ok={state.running} label={state.running ? "分析中" : "已停止"} />
+              <Badge ok={state.source_connected} label={state.source_type === "mjpeg" ? "樹莓派" : state.source_type} />
+              <Badge ok={state.vlm_enabled} label="多模態" />
+              <Badge ok={state.telegram_enabled} label="Telegram" />
+              <span className="ml-auto text-xs text-slate-500">{state.fps.toFixed(1)} 張／秒</span>
+            </>
           )}
+          {state?.error && <p className="w-full break-all text-sm text-rose-600">{state.error}</p>}
         </div>
+      </div>
 
+      <aside className="space-y-3 sm:space-y-4">
         {state?.zone_enabled && (
-          <div className="rounded-lg bg-white p-4 shadow">
+          <div className="rounded-xl bg-white p-4 shadow-sm">
             <h2 className="mb-2 font-semibold">今日進出</h2>
             <div className="grid grid-cols-3 text-center">
               <div>
@@ -55,13 +76,14 @@ export default function LivePage() {
           </div>
         )}
 
-        <div className="rounded-lg bg-white p-4 shadow">
+        <div className="rounded-xl bg-white p-4 shadow-sm">
           <h2 className="mb-2 font-semibold">畫面中的人（{state?.people.length ?? 0}）</h2>
-          <ul className="space-y-2 text-sm">
+          {state && state.people.length === 0 && <p className="text-sm text-slate-400">目前沒有偵測到人</p>}
+          <ul className="grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-1">
             {state?.people.map((p) => {
               const entries = Object.entries(p.behaviors) as [BehaviorCode, number][];
               return (
-                <li key={p.number} className="rounded border border-slate-200 p-2">
+                <li key={p.number} className="rounded-lg border border-slate-200 p-2.5">
                   <div className="font-semibold">{p.label}</div>
                   {entries.length === 0 ? (
                     <div className="text-slate-400">無異常行為</div>

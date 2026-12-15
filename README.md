@@ -97,7 +97,13 @@ source:
   url: http://<pi 的 IP>:8081/stream.mjpg
 ```
 
-要用多模態模型、Telegram 或門禁時，再把 `.env.example` 複製成 `.env` 填入金鑰，並在 `config.yaml` 打開對應的 `enabled`：
+把 `.env.example` 複製成 `.env`，至少填入網頁登入密碼（沒有設定的話伺服器不會啟動）：
+
+```text
+WEB_PASSWORD=<登入密碼>
+```
+
+要用多模態模型、Telegram 或門禁時，再在 `.env` 填入對應的金鑰，並在 `config.yaml` 打開對應的 `enabled`：
 
 ```yaml
 vlm:
@@ -125,7 +131,7 @@ python -m api
 INFO:     Uvicorn running on http://127.0.0.1:8080 (Press CTRL+C to quit)
 ```
 
-接著用瀏覽器打開 <http://127.0.0.1:8080>：
+接著用瀏覽器打開 <http://127.0.0.1:8080>，輸入 `WEB_PASSWORD` 登入：
 
 - **即時畫面**：幾秒後會出現標註好的畫面（人的框、`#編號`、行為與秒數）。右側「系統狀態」顯示「分析中」與每秒張數。
 - **事件紀錄**：行為超過門檻後會出現在這裡，附截圖。
@@ -135,7 +141,7 @@ INFO:     Uvicorn running on http://127.0.0.1:8080 (Press CTRL+C to quit)
 
 停止：在終端機按 `Ctrl+C`。
 
-想讓 Tailscale 上的其他電腦連進來，在 `config.yaml` 把 `web.host` 設成這台的 Tailscale IP（系統沒有登入密碼）。
+想讓 Tailscale 上的其他電腦連進來，在 `config.yaml` 把 `web.host` 設成這台的 Tailscale IP。
 
 ### 5. 之後每次啟動
 
