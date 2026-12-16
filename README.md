@@ -2,32 +2,71 @@
 
 LSA 期末專案：MOLi 實驗室攝影機行為偵測系統。
 
-鏡頭從高處往下拍實驗室，系統即時追蹤畫面中的每個人，偵測滑手機、趴睡、躺臥、拿遊戲搖桿、在電腦前沒在用電腦等行為，持續超過門檻就發 Telegram 警報。另外提供入口區進出計數、闖空門偵測，以及看即時畫面與事件紀錄的網頁。
+鏡頭從門口高處往下拍實驗室，系統即時追蹤畫面中的每個人，由多模態模型判斷每個人是不是在讀書、用電腦或走動，其餘行為（滑手機、睡覺、聊天、打遊戲等）持續超過門檻就發 Telegram 警報並附截圖。另外提供人臉自動歸人、入口區進出計數與場域人數、闖空門偵測，以及看即時畫面、事件紀錄、人員與設定的網頁。
 
-完整規格見 [docs/spec.md](docs/spec.md)。
+完整規格見 [docs/spec-v2.md](docs/spec-v2.md)。
 
-## 架構
+## 系統架構
 
 ```text
-docs/      規格文件
-pi/        樹莓派端：輸出鏡頭的 MJPEG 串流
-server/    伺服器端：拉串流、偵測、追蹤、行為判定、事件紀錄、警報、網頁
-  vision/
-    sources/     影像來源：影片檔、webcam、Pi 串流
-    detect/      姿態估計、物件偵測、搖桿偵測
-    track/       人員追蹤與編號
-    vlm/         多模態模型描述
-    behaviors/   行為判定規則
-    zones/       入口區、進出計數、闖空門偵測
-    faces/       人臉自動歸人
-    events/      事件紀錄與截圖
-    alerts/      Telegram 通知
-  api/           FastAPI
-  frontend/      React + TypeScript + Vite + Tailwind
-  tests/
+                  MJPEG                                     OpenAI 相容 API
+ ┌──────────┐  /stream.mjpg  ┌──────────────────────────┐  每 8 秒一張畫面 ┌────────────┐
+ │ 樹莓派   │ ─────────────> │ 伺服器                   │ ───────────────> │ 多模態模型 │
+ │ CSI 鏡頭 │                │  偵測追蹤 → 人臉歸人     │ <─────────────── │（實驗室）  │
+ └──────────┘                │  → 行為計時 → 事件與警報 │    JSON 判斷     └────────────┘
+                             │  進出計數、闖空門        │
+                             │  SQLite、FastAPI、網頁   │ ── sendPhoto ──> Telegram 群組
+                             └──────────────────────────┘
+                                 ^                  │ 唯讀查詢刷卡紀錄（選配）
+                     瀏覽器（Tailscale 內）         v
+                                                 門禁系統
 ```
 
-兩端之間只透過串流網址 `http://<pi>:<port>/stream.mjpg` 連接。需要開門時，伺服器呼叫門禁的 HTTP API。
+- **樹莓派端**只負責輸出鏡頭串流（無人觀看時自動閒置），不做任何分析，也不改動現場門禁主機。
+- **伺服器端**做所有分析，每秒約 5 張：
+  1. YOLO26-pose 偵測人與骨架，ByteTrack 追蹤，給每人當日流水號（`#1`、`#2`…）。
+  2. YuNet + SFace 收集清晰正面臉，自動歸成跨日的人員代號（`P001`…），可在網頁取名、合併。
+  3. 畫面有人時，背景把標註編號的畫面送給多模態模型，判斷每人屬於白名單（讀書／用電腦、走動、看不清楚）或其他行為；其他行為累計到 `B0`，姿勢大幅改變時立刻停止計時並重新確認。
+  4. 累計超過門檻送第一階段警報，同一人在冷卻時間內再犯會延續計時，滿第二階段門檻再升級提醒。
+  5. 入口區多邊形統計進場、離場與場域人數；進場時間窗內沒有刷卡紀錄，就挑 2 張最清晰的截圖發闖空門警報。
+- **網頁**由 FastAPI 直接提供編譯好的前端，所有 API 都要登入；服務只綁在 Tailscale IP 上。
+
+### 目錄結構
+
+```text
+docs/            規格文件
+pi/              樹莓派端：輸出鏡頭的 MJPEG 串流與 systemd 服務檔
+server/          伺服器端
+  vision/
+    sources/     影像來源：影片檔、webcam、Pi 串流
+    detect/      姿態估計與追蹤（物件、搖桿模型為選配）
+    track/       每日流水號與跟丟容忍
+    vlm/         多模態白名單判斷與證據畫面保存
+    behaviors/   B0 白名單規則、B1～B6 選配規則、分階段與冷卻計時
+    zones/       入口區、進出計數、刷卡來源、闖空門截圖挑選
+    faces/       人臉自動歸人與樣本存放
+    events/      SQLite 事件紀錄與截圖
+    alerts/      Telegram 單圖與相簿通知
+    door.py      門禁 API 用戶端（唯讀查詢刷卡紀錄）
+    pipeline.py  主分析迴圈
+  api/           FastAPI 後端與登入驗證
+  frontend/      網頁前端（MOLi monitor）
+  tests/         自動化測試
+```
+
+## 技術棧
+
+| 部分 | 技術 |
+|---|---|
+| 樹莓派端 | Raspberry Pi 3B + ov5647 鏡頭、`rpicam-vid`、Python 標準庫 HTTP 伺服器、systemd |
+| 偵測與追蹤 | Ultralytics YOLO26-pose（`yolo26n-pose.pt`）、ByteTrack；選配 YOLO26 物件偵測與 YOLOE 搖桿偵測 |
+| 人臉 | OpenCV YuNet（偵測）、SFace（特徵比對） |
+| 行為判斷 | 實驗室自架多模態模型（OpenAI 相容 `/v1/chat/completions`）＋本地骨架與姿勢變化規則 |
+| 後端 | Python 3.11、FastAPI、Uvicorn、SQLAlchemy + SQLite、PyYAML |
+| 前端 | React 19、TypeScript、Vite、Tailwind CSS v4 |
+| 通知 | Telegram Bot API（`sendPhoto`、`sendMediaGroup`） |
+| 部署 | Docker Compose（linux/amd64、CPU）、Tailscale |
+| 測試 | pytest、httpx |
 
 ## 啟動流程
 
@@ -133,11 +172,12 @@ INFO:     Uvicorn running on http://127.0.0.1:8080 (Press CTRL+C to quit)
 
 接著用瀏覽器打開 <http://127.0.0.1:8080>，輸入 `WEB_PASSWORD` 登入：
 
-- **即時畫面**：幾秒後會出現標註好的畫面（人的框、`#編號`、行為與秒數）。右側「系統狀態」顯示「分析中」與每秒張數。
-- **事件紀錄**：行為超過門檻後會出現在這裡，附截圖。
-- **設定**：調門檻、畫入口區、換影像來源，存檔後立即生效。
+- **即時畫面**：幾秒後會出現標註好的畫面（人的框、`#編號`、行為與秒數）。旁邊有系統狀態、場域人數與進出統計，以及畫面中每個人的動作與累計進度條。
+- **事件紀錄**：行為事件與進出紀錄兩個分頁，點截圖可全螢幕檢視。
+- **人員**：自動歸人的結果，可以取名、刪除單張樣本、合併被拆成兩人的同一人。
+- **設定**：調門檻、冷卻與提醒間隔、畫入口區、換影像來源，存檔後立即生效。
 
-第一次啟動會先下載模型（`yolo26n-pose.pt`、`yolo26n.pt`、`yoloe-26s-seg.pt`，以及 YOLOE 用的文字編碼器 `mobileclip2_b.ts` 約 240 MB），畫面要等下載完才會出現。這些檔案存在 `server/` 底下，已被 `.gitignore` 擋掉，之後啟動就不用再下載。
+第一次啟動會先下載模型：姿態模型 `yolo26n-pose.pt`，以及人臉用的 YuNet、SFace（存在 `server/models/`），畫面要等下載完才會出現。在設定裡打開 `models.objects` 或 `models.gamepad` 時，才會另外下載 `yolo26n.pt`、`yoloe-26s-seg.pt` 與 YOLOE 的文字編碼器（約 240 MB）。這些檔案都已被 `.gitignore` 擋掉，之後啟動就不用再下載。
 
 停止：在終端機按 `Ctrl+C`。
 
@@ -212,7 +252,12 @@ Pi 的 IP 只寫在 `config.yaml`，不要寫進任何會 commit 的檔案。
 - token 等同 bot 的密碼，只能放在 `.env`（已被 `.gitignore` 擋掉），不要貼到群組、程式碼或截圖裡。外洩的話到 BotFather 用 `/revoke` 換一組新的。
 - `.env` 只在伺服器啟動時讀取一次，改了 token 或 chat ID 要重新啟動伺服器（`Ctrl+C` 後再 `python -m api`）。
 - 沒有打開 `enabled` 時，警報內容只會印在終端機上，方便開發時確認。
-- 警報規則：行為超過門檻送一則（附截圖），沒停的話每 5 分鐘（`alerts.repeat_minutes`）再提醒一次，行為結束不另外通知。
+- 警報規則：
+  1. 行為累計超過門檻送第一則（附送去多模態判斷當下的畫面）。
+  2. 同一個人（認得臉就依人臉，否則依當日編號）在 `alerts.cooldown_seconds`（預設 60 秒）內短暫停下又再犯，會延續原本的累計時間，不重發第一則。
+  3. 累計滿 `alerts.stage2_seconds`（預設 60 秒，設 0 停用）送第二階段提醒。
+  4. 之後仍沒停，每 `alerts.repeat_minutes`（預設 5 分鐘）再提醒一次。行為結束不另外通知。
+  5. 闖空門警報一次送 2 張時間錯開、最清晰的進場截圖。
 
 | 測試時的錯誤訊息 | 處理 |
 |---|---|
@@ -229,7 +274,8 @@ Pi 的 IP 只寫在 `config.yaml`，不要寫進任何會 commit 的檔案。
 | 系統狀態顯示「已停止」 | 影片播完且 `source.loop: false`；或來源出錯，看終端機的錯誤訊息 |
 | `error while attempting to bind on address` | 8080 埠被佔用，在 `config.yaml` 改 `web: {port: 8090}` |
 | 第一次啟動很久都沒畫面 | 正在下載模型，看終端機的下載進度 |
-| 每秒張數遠低於 5 | CPU 不夠快，可把 `models.object_every_n` 調大，或把 `analysis.fps` 調低；計時一律照實際時間算，不會少算 |
+| 每秒張數遠低於 5 | CPU 不夠快，確認 `models.objects`、`models.gamepad` 是 `null`，或把 `analysis.fps` 調低；計時一律照實際時間算，不會少算 |
+| 畫面顯示 `[DARK PAUSED]` | 畫面太暗（低於 `analysis.min_brightness`），暫停偵測；開燈後自動恢復 |
 | Pi 串流連不上 | 確認 Pi 上 `rpicam-vid --list-cameras` 看得到鏡頭、`stream.py` 有在跑，且兩台在同一個內網或 Tailscale |
 
 ## 開發
@@ -262,6 +308,28 @@ docker compose logs -f                                       # 看 log
 ```
 
 映像建置時就把模型下載好了，容器啟動後不需要連外。資料（SQLite、截圖）存在 `server/data/`，設定在 `server/config/config.yaml`，網頁一樣是 `http://<伺服器>:8080`。
+
+## 更新紀錄
+
+### 第二版
+
+- 行為判斷改為多模態白名單排除法：讀書／用電腦、走動以外的行為都累計到 `B0`（沒在讀書），預設門檻 12 秒；B1～B6 改為選配，預設停用。
+- 加入本地姿勢變化保護：位置或框高度大幅改變時立刻停止計時並提早重新確認。
+- 物件與搖桿模型預設不載入，省下 CPU。
+- 人臉自動歸人（YuNet + SFace），網頁新增人員頁：取名、刪除樣本、合併同一人。
+- 警報加入同人冷卻、第二階段升級與較短的文案；證據圖改用送去多模態判斷當下的畫面。
+- 闖空門警報改送 2 張時間錯開、最清晰的進場截圖。
+- 依進出計數顯示場域人數；畫面太暗時暫停偵測。
+- 網頁加入單一密碼登入（連續失敗 10 次鎖定）與手機版版面；事件紀錄分行為與進出兩個分頁，並支援全螢幕燈箱。
+- 追蹤跟丟容忍與行為中斷容忍調整為 10 秒與 5 秒。
+
+### 第一版
+
+- 伺服器分析流程：影像來源（影片檔、webcam、Pi 串流）、YOLO26-pose 偵測與追蹤、B1～B6 骨架與物件規則、入口區進出計數與闖空門偵測、SQLite 事件紀錄、Telegram 警報。
+- React 網頁：即時畫面、事件紀錄、設定頁。
+- 樹莓派 MJPEG 串流程式與 systemd 服務檔。
+- Docker 映像與 compose 部署，服務只綁在 Tailscale IP；移除手動開門端點。
+- 行為規則、計時、追蹤、入口區與 API 的自動化測試。
 
 ## 不要 commit 的東西
 

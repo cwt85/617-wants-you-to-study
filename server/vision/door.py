@@ -1,11 +1,11 @@
 """門禁 HTTP API 用戶端（規格 3.3）。
 
-流程：POST /login（表單 username、password）拿到 admin_token cookie：
-- 查詢刷卡與遠端開門紀錄：GET /admin/logs、GET /admin/door/events（唯讀，給闖空門比對用）
-- 遠端開門：POST /admin/door/unlock（給後續階段自動開門用）
-
-cookie 有效 8 小時，過期（或被拒絕）就重新登入。
-帳密從 .env 讀：DOOR_ADMIN_USERNAME、DOOR_ADMIN_PASSWORD。
+提供兩種模式：
+1. 唯讀刷卡查詢（推薦，不需要管理員密碼）：
+   使用 .env 的 DOOR_READONLY_TOKEN，以 Authorization: Bearer 呼叫
+   GET /api/door/recent-unlocks?seconds=120，取得 door_unlocked（是否常開）與開門時間戳。
+2. 管理員模式（僅供選配或後續自動開門）：
+   POST /login 取得 admin_token cookie，呼叫 /admin/logs、/admin/door/events 或 /admin/door/unlock。
 """
 
 from __future__ import annotations
@@ -35,10 +35,18 @@ def _parse_ts(value: str | None) -> float | None:
 
 
 class DoorClient:
-    def __init__(self, base_url: str, username: str | None, password: str | None, timeout: float = 10):
+    def __init__(
+        self,
+        base_url: str,
+        username: str | None = None,
+        password: str | None = None,
+        timeout: float = 10,
+        readonly_token: str | None = None,
+    ):
         self.base_url = base_url.rstrip("/")
         self.username = username
         self.password = password
+        self.readonly_token = (readonly_token or "").strip() or None
         self.timeout = timeout
         self._session = requests.Session()
         self._logged_in_at = 0.0
@@ -46,7 +54,9 @@ class DoorClient:
 
     @property
     def configured(self) -> bool:
-        return bool(self.base_url and not self.base_url.startswith("http://<") and self.username and self.password)
+        valid_url = bool(self.base_url and not self.base_url.startswith("http://<"))
+        has_auth = bool(self.readonly_token or (self.username and self.password))
+        return valid_url and has_auth
 
     def _login(self) -> None:
         if not self.username or not self.password:
@@ -74,8 +84,35 @@ class DoorClient:
                 return resp
             return resp  # type: ignore[possibly-undefined]
 
+    def recent_unlock_status(self, seconds: int = 120) -> tuple[bool, list[float]]:
+        """唯讀查詢門禁是否處於常開模式，以及最近開門／刷卡的 Unix 時間戳。
+
+        優先走獨立唯讀端點 GET /api/door/recent-unlocks（使用 DOOR_READONLY_TOKEN）；
+        若未設定唯讀 token 且有管理員帳密，則退回舊版 /admin/logs 與 /admin/door/events。
+        """
+        if self.readonly_token:
+            resp = requests.get(
+                f"{self.base_url}/api/door/recent-unlocks",
+                params={"seconds": seconds},
+                headers={"Authorization": f"Bearer {self.readonly_token}"},
+                timeout=self.timeout,
+            )
+            if not resp.ok:
+                log.warning("查詢門禁唯讀開門介面失敗：HTTP %s", resp.status_code)
+                return False, []
+            payload = resp.json()
+            door_unlocked = bool(payload.get("door_unlocked", False))
+            timestamps = [
+                ts
+                for row in payload.get("unlocks", [])
+                if (ts := _parse_ts(row.get("at"))) is not None
+            ]
+            return door_unlocked, sorted(timestamps)
+
+        return False, self.recent_swipes()
+
     def recent_swipes(self, limit: int = 50) -> list[float]:
-        """唯讀查詢最近刷卡（/admin/logs）與遠端開門（/admin/door/events）的 Unix 時間清單。"""
+        """管理員介面相容：查詢最近刷卡（/admin/logs）與遠端開門（/admin/door/events）時間。"""
         timestamps: list[float] = []
 
         resp = self._request("GET", "/admin/logs", params={"limit": limit})

@@ -67,6 +67,14 @@ def test_unalerted_episode_leaves_no_record():
     assert events == []
 
 
+def test_disabled_behavior_not_in_ongoing():
+    """門檻為停用（不在 thresholds 裡）的舊規則不應進入計時或顯示第二條讀條。"""
+    timer = BehaviorTimer(grace_seconds=3, repeat_seconds=60)
+    timer.step(0.0, {1: {"B0": (True, 0.85), "B1": (True, 0.75)}}, {"B0": 12.0})
+    timer.step(5.0, {1: {"B0": (True, 0.85), "B1": (True, 0.75)}}, {"B0": 12.0})
+    assert list(timer.ongoing(5.0)[1].keys()) == ["B0"]
+
+
 def test_end_all():
     timer = BehaviorTimer(grace_seconds=3, repeat_seconds=60)
     run(timer, [(t, True) for t in range(12)])

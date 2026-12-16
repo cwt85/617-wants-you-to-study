@@ -108,13 +108,19 @@ export default function LivePage() {
   const { data: recentEvents } = usePolling(() => api.events({ limit: 4, offset: 0 }), 8000);
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
 
+  const eventAction = (ev: { behavior: BehaviorCode; description: string | null }) => {
+    const desc = ev.description?.replace(/[，。、！？,.!?\s]+/g, "") ?? "";
+    if (ev.behavior === "B0" && desc && desc.length <= 8) return desc;
+    return state?.behavior_names[ev.behavior] ?? "沒在讀書";
+  };
+
   const recentSnapshots: LightboxItem[] = (recentEvents?.items ?? [])
     .filter((e) => e.snapshot)
     .map((e) => ({
       url: snapshotUrl(e.snapshot!),
-      title: `${who(e)} · ${state?.behavior_names[e.behavior] ?? e.behavior}`,
+      title: `${who(e)} · ${eventAction(e)}`,
       subtitle: `${formatTime(e.started_at)} · 持續 ${formatDuration(e.duration_s)}`,
-      detail: e.description,
+      detail: e.description && e.description.replace(/[，。、！？,.!?\s]+/g, "").length > 8 ? e.description : null,
     }));
 
   const sourceLabel =
@@ -215,7 +221,7 @@ export default function LivePage() {
                         {entries.length === 0 ? (p.activity ?? "正常") : hasAlert ? "已超標" : "累計中"}
                       </span>
                     </div>
-                    {p.activity_detail && (
+                    {p.activity_detail && entries.length === 0 && (
                       <p className="mt-1 text-xs text-zinc-500">{p.activity_detail}</p>
                     )}
                     {entries.length > 0 && (
@@ -227,7 +233,7 @@ export default function LivePage() {
                           const labelText =
                             code === "B0" && p.activity
                               ? `${state.behavior_names[code]}（${p.activity}）`
-                              : `${code} ${state.behavior_names[code]}`;
+                              : (state.behavior_names[code] ?? "沒在讀書");
                           return (
                             <div key={code} className="space-y-1">
                               <div className="flex items-center justify-between text-xs">
@@ -285,13 +291,13 @@ export default function LivePage() {
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-1 text-xs">
                         <span className="truncate font-medium text-zinc-900">
-                          {who(ev)} · {state?.behavior_names[ev.behavior] ?? ev.behavior}
+                          {who(ev)} · {eventAction(ev)}
                         </span>
                         <span className="font-mono-num shrink-0 text-[11px] text-zinc-500">
                           {formatDuration(ev.duration_s)}
                         </span>
                       </div>
-                      <p className="truncate text-[11px] text-zinc-500">{ev.description ?? formatTime(ev.started_at)}</p>
+                      <p className="truncate text-[11px] text-zinc-500">{formatTime(ev.started_at)}</p>
                     </div>
                   </li>
                 );

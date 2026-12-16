@@ -217,6 +217,10 @@ class SwipeSource(ABC):
     def swipes(self) -> list[float]:
         """所有刷卡時間（Unix timestamp）。"""
 
+    def is_door_unlocked(self) -> bool:
+        """門禁目前是否處於常開免刷卡狀態（True 時不判闖空門）。"""
+        return False
+
 
 class NoSwipeSource(SwipeSource):
     def swipes(self) -> list[float]:
@@ -256,31 +260,40 @@ class FileSwipeSource(SwipeSource):
 
 
 class DoorApiSwipeSource(SwipeSource):
-    """透過門禁 HTTP API（GET /admin/logs、/admin/door/events）查詢真實刷卡與開門紀錄。"""
+    """透過門禁唯讀 API（GET /api/door/recent-unlocks）查詢刷卡／開門紀錄與是否常開。"""
 
-    def __init__(self, client: DoorClient, cache_seconds: float = 3.0):
+    def __init__(self, client: DoorClient, cache_seconds: float = 3.0, window_seconds: int = 120):
         self.client = client
         self.cache_seconds = cache_seconds
+        self.window_seconds = window_seconds
         self._last_fetch = 0.0
         self._cache: list[float] = []
+        self._door_unlocked = False
         self._warned = False
 
-    def swipes(self) -> list[float]:
+    def _refresh(self) -> None:
         now = time.monotonic()
         if now - self._last_fetch < self.cache_seconds:
-            return self._cache
+            return
         self._last_fetch = now
         if not self.client.configured:
             if not self._warned:
-                log.warning("門禁刷卡 API 尚未設定完整（請檢查 door_api.base_url 與 .env 的 DOOR_ADMIN_*）")
+                log.warning("門禁刷卡 API 尚未設定完整（請檢查 door_api.base_url 與 .env 的 DOOR_READONLY_TOKEN）")
                 self._warned = True
-            return self._cache
+            return
         try:
-            self._cache = self.client.recent_swipes()
+            self._door_unlocked, self._cache = self.client.recent_unlock_status(seconds=self.window_seconds)
             self._warned = False
         except Exception as exc:
             log.warning("讀取門禁刷卡 API 失敗：%s", exc)
+
+    def swipes(self) -> list[float]:
+        self._refresh()
         return self._cache
+
+    def is_door_unlocked(self) -> bool:
+        self._refresh()
+        return self._door_unlocked
 
 
 def create_swipe_source(
@@ -289,6 +302,7 @@ def create_swipe_source(
     door_cfg: dict | None = None,
     door_username: str | None = None,
     door_password: str | None = None,
+    door_readonly_token: str | None = None,
 ) -> SwipeSource:
     kind = (cfg or {}).get("type")
     if kind == "file":
@@ -296,8 +310,12 @@ def create_swipe_source(
         return FileSwipeSource(p if p.is_absolute() else base_dir / p)
     if kind == "door_api":
         base_url = (door_cfg or {}).get("base_url") or cfg.get("base_url") or ""
-        client = DoorClient(base_url, door_username, door_password)
-        return DoorApiSwipeSource(client, cache_seconds=float(cfg.get("cache_seconds", 3.0)))
+        client = DoorClient(base_url, door_username, door_password, readonly_token=door_readonly_token)
+        return DoorApiSwipeSource(
+            client,
+            cache_seconds=float(cfg.get("cache_seconds", 3.0)),
+            window_seconds=int(cfg.get("window_seconds", 120)),
+        )
     return NoSwipeSource()
 
 
@@ -315,12 +333,14 @@ class IntrusionDetector:
         self._pending.append(event)
 
     def check(self, now: float) -> list[ZoneEvent]:
-        """回傳已經可以下結論、而且「沒有刷卡」的進場事件。"""
+        """回傳已經可以下結論、而且「沒有刷卡」的進場事件；門處於常開免刷卡時不判闖空門。"""
         ready = [e for e in self._pending if now - e.timestamp >= self.window_after]
         if not ready:
             return []
         self._pending = [e for e in self._pending if e not in ready]
         swipes = self.source.swipes()
+        if self.source.is_door_unlocked():
+            return []
         intrusions = []
         for e in ready:
             match = next(

@@ -89,23 +89,34 @@ function Pager({ page, total, onChange }: { page: number; total: number; onChang
 
 function BehaviorEvents() {
   const [page, setPage] = useState(0);
-  const [behavior, setBehavior] = useState("");
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
 
   const { data, error } = usePolling(
-    () => api.events({ limit: PAGE_SIZE, offset: page * PAGE_SIZE, behavior }),
+    () => api.events({ limit: PAGE_SIZE, offset: page * PAGE_SIZE }),
     5000,
-    [page, behavior],
+    [page],
   );
 
   const items = data?.items ?? [];
+  // B0 統一代表沒在讀書，若有簡短動作詞（如滑手機、躺著、趴睡）就直接顯示該動作詞
+  const actionLabel = (e: { behavior: BehaviorCode; description: string | null }) => {
+    const desc = e.description?.replace(/[，。、！？,.!?\s]+/g, "") ?? "";
+    if (e.behavior === "B0" && desc && desc.length <= 8) return desc;
+    return NAMES[e.behavior] ?? "沒在讀書";
+  };
+  const extraDetail = (e: { behavior: BehaviorCode; description: string | null }) => {
+    if (!e.description) return null;
+    const desc = e.description.replace(/[，。、！？,.!?\s]+/g, "");
+    if (e.behavior === "B0" && desc.length <= 8) return null; // 已顯示在行為標籤中，不重複顯示
+    return e.description;
+  };
   const lightboxItems: LightboxItem[] = items
     .filter((e) => e.snapshot)
     .map((e) => ({
       url: snapshotUrl(e.snapshot!),
-      title: `${who(e)} · ${e.behavior} ${NAMES[e.behavior]}`,
+      title: `${who(e)} · ${actionLabel(e)}`,
       subtitle: `${formatTime(e.started_at)} · ${formatDuration(e.duration_s)} · 信心 ${e.confidence.toFixed(2)}`,
-      detail: e.description,
+      detail: extraDetail(e),
     }));
 
   const openSnap = (rel: string) => {
@@ -115,68 +126,37 @@ function BehaviorEvents() {
 
   return (
     <div className="space-y-3">
-      <div className="flex gap-1.5 overflow-x-auto pb-0.5">
-        <button
-          type="button"
-          onClick={() => {
-            setBehavior("");
-            setPage(0);
-          }}
-          className={`shrink-0 cursor-pointer rounded-full border px-3 py-1 text-xs font-medium transition ${
-            behavior === ""
-              ? "border-zinc-900 bg-zinc-900 text-white"
-              : "border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50"
-          }`}
-        >
-          全部
-        </button>
-        {(Object.entries(NAMES) as [BehaviorCode, string][]).map(([code, name]) => (
-          <button
-            key={code}
-            type="button"
-            onClick={() => {
-              setBehavior(code);
-              setPage(0);
-            }}
-            className={`shrink-0 cursor-pointer rounded-full border px-3 py-1 text-xs font-medium transition ${
-              behavior === code
-                ? "border-zinc-900 bg-zinc-900 text-white"
-                : "border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50"
-            }`}
-          >
-            {code} {name}
-          </button>
-        ))}
-      </div>
-
       {error && <p className="text-sm text-rose-600">{error}</p>}
 
       <div className="space-y-2 sm:hidden">
-        {items.map((e) => (
-          <article key={e.id} className="flex gap-3 rounded-xl border border-zinc-200 bg-white p-3 shadow-xs">
-            {e.snapshot && (
-              <button
-                type="button"
-                onClick={() => openSnap(e.snapshot!)}
-                className="h-20 w-28 shrink-0 cursor-pointer overflow-hidden rounded-lg bg-zinc-900"
-              >
-                <img src={snapshotUrl(e.snapshot)} alt="警報截圖" loading="lazy" className="h-full w-full object-cover" />
-              </button>
-            )}
-            <div className="min-w-0 flex-1 space-y-0.5 text-sm">
-              <div className="font-semibold text-zinc-900">
-                {who(e)} · {NAMES[e.behavior]}
+        {items.map((e) => {
+          const extra = extraDetail(e);
+          return (
+            <article key={e.id} className="flex gap-3 rounded-xl border border-zinc-200 bg-white p-3 shadow-xs">
+              {e.snapshot && (
+                <button
+                  type="button"
+                  onClick={() => openSnap(e.snapshot!)}
+                  className="h-20 w-28 shrink-0 cursor-pointer overflow-hidden rounded-lg bg-zinc-900"
+                >
+                  <img src={snapshotUrl(e.snapshot)} alt="警報截圖" loading="lazy" className="h-full w-full object-cover" />
+                </button>
+              )}
+              <div className="min-w-0 flex-1 space-y-0.5 text-sm">
+                <div className="font-semibold text-zinc-900">
+                  {who(e)} · {actionLabel(e)}
+                </div>
+                <div className="font-mono-num text-xs text-zinc-500">
+                  {formatTime(e.started_at)} · {formatDuration(e.duration_s)}
+                  {e.ended_at === null && (
+                    <span className="ml-1.5 rounded bg-rose-100 px-1.5 py-0.5 text-[11px] font-medium text-rose-700">進行中</span>
+                  )}
+                </div>
+                {extra && <p className="text-xs text-zinc-600">{extra}</p>}
               </div>
-              <div className="font-mono-num text-xs text-zinc-500">
-                {formatTime(e.started_at)} · {formatDuration(e.duration_s)}
-                {e.ended_at === null && (
-                  <span className="ml-1.5 rounded bg-rose-100 px-1.5 py-0.5 text-[11px] font-medium text-rose-700">進行中</span>
-                )}
-              </div>
-              {e.description && <p className="text-xs text-zinc-600">{e.description}</p>}
-            </div>
-          </article>
-        ))}
+            </article>
+          );
+        })}
         {data && items.length === 0 && (
           <div className="rounded-xl border border-zinc-200 bg-white p-8 text-center text-sm text-zinc-400">還沒有事件</div>
         )}
@@ -191,48 +171,50 @@ function BehaviorEvents() {
               <th className="px-3 py-2.5">人員</th>
               <th className="px-3 py-2.5">行為</th>
               <th className="px-3 py-2.5">持續</th>
-              <th className="px-3 py-2.5">描述</th>
               <th className="px-3 py-2.5 text-right">信心</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-zinc-100">
-            {items.map((e) => (
-              <tr key={e.id} className="align-middle hover:bg-zinc-50/70">
-                <td className="px-3 py-2">
-                  {e.snapshot ? (
-                    <button
-                      type="button"
-                      onClick={() => openSnap(e.snapshot!)}
-                      className="block h-14 w-24 cursor-zoom-in overflow-hidden rounded-md bg-zinc-900"
-                    >
-                      <img src={snapshotUrl(e.snapshot)} alt="警報截圖" loading="lazy" className="h-full w-full object-cover" />
-                    </button>
-                  ) : (
-                    <span className="text-zinc-300">—</span>
-                  )}
-                </td>
-                <td className="font-mono-num whitespace-nowrap px-3 py-2 text-xs text-zinc-600">{formatTime(e.started_at)}</td>
-                <td className="whitespace-nowrap px-3 py-2 font-medium text-zinc-900">{who(e)}</td>
-                <td className="whitespace-nowrap px-3 py-2 text-zinc-800">
-                  <span className="rounded-md bg-zinc-100 px-2 py-0.5 text-xs font-medium text-zinc-700">
-                    {e.behavior} {NAMES[e.behavior]}
-                  </span>
-                </td>
-                <td className="font-mono-num whitespace-nowrap px-3 py-2 text-xs text-zinc-700">
-                  {formatDuration(e.duration_s)}
-                  {e.ended_at === null && (
-                    <span className="ml-1.5 rounded bg-rose-100 px-1.5 py-0.5 text-[11px] font-medium text-rose-700">進行中</span>
-                  )}
-                </td>
-                <td className="max-w-md px-3 py-2 text-xs text-zinc-600">{e.description ?? "—"}</td>
-                <td className="font-mono-num whitespace-nowrap px-3 py-2 text-right text-xs text-zinc-500">
-                  {e.confidence.toFixed(2)}
-                </td>
-              </tr>
-            ))}
+            {items.map((e) => {
+              const extra = extraDetail(e);
+              return (
+                <tr key={e.id} className="align-middle hover:bg-zinc-50/70">
+                  <td className="px-3 py-2">
+                    {e.snapshot ? (
+                      <button
+                        type="button"
+                        onClick={() => openSnap(e.snapshot!)}
+                        className="block h-14 w-24 cursor-zoom-in overflow-hidden rounded-md bg-zinc-900"
+                      >
+                        <img src={snapshotUrl(e.snapshot)} alt="警報截圖" loading="lazy" className="h-full w-full object-cover" />
+                      </button>
+                    ) : (
+                      <span className="text-zinc-300">—</span>
+                    )}
+                  </td>
+                  <td className="font-mono-num whitespace-nowrap px-3 py-2 text-xs text-zinc-600">{formatTime(e.started_at)}</td>
+                  <td className="whitespace-nowrap px-3 py-2 font-medium text-zinc-900">{who(e)}</td>
+                  <td className="px-3 py-2 text-zinc-800">
+                    <span className="inline-block rounded-md bg-zinc-100 px-2 py-0.5 text-xs font-medium text-zinc-700">
+                      {actionLabel(e)}
+                    </span>
+                    {extra && <p className="mt-1 max-w-md text-xs text-zinc-500">{extra}</p>}
+                  </td>
+                  <td className="font-mono-num whitespace-nowrap px-3 py-2 text-xs text-zinc-700">
+                    {formatDuration(e.duration_s)}
+                    {e.ended_at === null && (
+                      <span className="ml-1.5 rounded bg-rose-100 px-1.5 py-0.5 text-[11px] font-medium text-rose-700">進行中</span>
+                    )}
+                  </td>
+                  <td className="font-mono-num whitespace-nowrap px-3 py-2 text-right text-xs text-zinc-500">
+                    {e.confidence.toFixed(2)}
+                  </td>
+                </tr>
+              );
+            })}
             {data && items.length === 0 && (
               <tr>
-                <td colSpan={7} className="p-8 text-center text-sm text-zinc-400">
+                <td colSpan={6} className="p-8 text-center text-sm text-zinc-400">
                   還沒有事件
                 </td>
               </tr>

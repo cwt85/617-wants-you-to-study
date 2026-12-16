@@ -132,6 +132,7 @@ class Pipeline:
             door_cfg=self.cfg.get("door_api"),
             door_username=Config.secret("DOOR_ADMIN_USERNAME"),
             door_password=Config.secret("DOOR_ADMIN_PASSWORD"),
+            door_readonly_token=Config.secret("DOOR_READONLY_TOKEN"),
         )
         return IntrusionDetector(
             swipe_source,
@@ -300,7 +301,7 @@ class Pipeline:
         ongoing = self.timer.ongoing(now)
         for p in people:
             p.behaviors = ongoing.get(p.number, {})
-        annotated = self.render(frame.image, people)
+        annotated = self.render(frame.image, people, now=now)
         by_number = {p.number: p for p in people}
         for ev in timer_events:
             self._handle_timer_event(ev, annotated, now, by_number.get(ev.episode.number))
@@ -453,7 +454,7 @@ class Pipeline:
         self._entry_frames.prune({pid for pid in pending_ids if pid is not None})
 
     # ---------- 畫面標註與發布 ----------
-    def render(self, image: np.ndarray, people: list[Person], dark: bool = False) -> np.ndarray:
+    def render(self, image: np.ndarray, people: list[Person], dark: bool = False, now: float | None = None) -> np.ndarray:
         """畫出入口區、每個人的框、編號、行為與累計秒數。"""
         out = image.copy()
         h, w = out.shape[:2]
@@ -469,7 +470,15 @@ class Pipeline:
             alerting = any(sec >= self.thresholds.get(code, float("inf")) for code, sec in p.behaviors.items())
             color = COLOR_ALERT if alerting else COLOR_NORMAL
             cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
-            lines = [_overlay_label(p)] + [f"{c} {int(s)}s" for c, s in sorted(p.behaviors.items())]
+            vlm_tag = None
+            if now is not None:
+                r = self.vlm.get(p.number, now)
+                if r is not None:
+                    vlm_tag = "IDLE" if r.activity == "idle_at_computer" else r.activity.upper()
+            lines = [_overlay_label(p)] + [
+                f"{(vlm_tag or 'SLACK') if c == 'B0' else c} {int(s)}s"
+                for c, s in sorted(p.behaviors.items())
+            ]
             for i, text in enumerate(lines):
                 y = y1 - 8 - (len(lines) - 1 - i) * 22
                 if y < 16:  # 太靠上就改畫在框內

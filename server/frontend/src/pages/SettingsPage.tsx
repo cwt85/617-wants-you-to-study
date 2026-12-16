@@ -3,16 +3,6 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, type AppConfig } from "../api";
 import { IconCheck, IconChevronRight, IconRefresh, IconTrash, IconUndo } from "../components/Icons";
 
-const BEHAVIOR_FIELDS: [string, string][] = [
-  ["B0_slacking", "B0 沒在讀書（VLM 白名單）"],
-  ["B1_phone", "B1 滑手機（舊規則）"],
-  ["B2_sleep", "B2 趴睡（舊規則）"],
-  ["B3_lying", "B3 躺臥（舊規則）"],
-  ["B4_gamepad", "B4 拿搖桿（舊規則）"],
-  ["B5_idle_at_computer", "B5 在電腦前沒在用（舊規則）"],
-  ["B6_computer_game", "B6 用電腦打遊戲（舊規則）"],
-];
-
 function Section({ title, subtitle, children }: { title: string; subtitle?: string; children: ReactNode }) {
   return (
     <section className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs">
@@ -178,27 +168,60 @@ export default function SettingsPage() {
       <h1 className="text-base font-semibold text-zinc-900">設定</h1>
 
       <div className="grid gap-4 lg:grid-cols-2">
-        <Section title="行為門檻" subtitle="持續多久才警報；留空代表停用">
-          {BEHAVIOR_FIELDS.map(([key, label]) => (
-            <NumberField
-              key={key}
-              label={label}
-              unit="秒"
-              value={cfg.behaviors?.[key] ?? null}
-              onChange={(v) => set(["behaviors", key], v)}
-            />
-          ))}
+        <Section title="行為偵測" subtitle="多模態白名單排除（讀書／用電腦、走動與看不清以外皆視為沒在讀書）">
+          <NumberField
+            label="沒在讀書門檻"
+            unit="秒"
+            value={cfg.behaviors?.B0_slacking ?? null}
+            onChange={(v) => set(["behaviors", "B0_slacking"], v)}
+          />
+          <NumberField
+            label="行為中斷容忍"
+            unit="秒"
+            step={0.5}
+            value={cfg.analysis?.grace_seconds}
+            onChange={(v) => set(["analysis", "grace_seconds"], v)}
+          />
+          <NumberField
+            label="追蹤跟丟容忍"
+            unit="秒"
+            step={0.5}
+            value={cfg.analysis?.track_lost_seconds}
+            onChange={(v) => set(["analysis", "track_lost_seconds"], v)}
+          />
+          <NumberField
+            label="目標分析張數"
+            unit="張／秒"
+            step={0.5}
+            value={cfg.analysis?.fps}
+            onChange={(v) => set(["analysis", "fps"], v)}
+          />
+          <NumberField
+            label="關燈暫停亮度（0＝停用）"
+            value={cfg.analysis?.min_brightness ?? 0}
+            onChange={(v) => set(["analysis", "min_brightness"], v ?? 0)}
+          />
         </Section>
 
-        <Section title="分析與警報">
-          <NumberField label="目標分析張數" unit="張／秒" step={0.5} value={cfg.analysis?.fps} onChange={(v) => set(["analysis", "fps"], v)} />
-          <NumberField label="行為中斷容忍" unit="秒" step={0.5} value={cfg.analysis?.grace_seconds} onChange={(v) => set(["analysis", "grace_seconds"], v)} />
-          <NumberField label="追蹤跟丟容忍" unit="秒" step={0.5} value={cfg.analysis?.track_lost_seconds} onChange={(v) => set(["analysis", "track_lost_seconds"], v)} />
-          <div className="border-t border-zinc-100 pt-2 space-y-2.5">
-            <NumberField label="同人警報冷卻" unit="秒" value={cfg.alerts?.cooldown_seconds ?? null} onChange={(v) => set(["alerts", "cooldown_seconds"], v ?? 0)} />
-            <NumberField label="第二階段累計門檻" unit="秒" value={cfg.alerts?.stage2_seconds ?? null} onChange={(v) => set(["alerts", "stage2_seconds"], v)} />
-            <NumberField label="後續重複提醒" unit="分鐘" value={cfg.alerts?.repeat_minutes} onChange={(v) => set(["alerts", "repeat_minutes"], v)} />
-          </div>
+        <Section title="警報與冷卻" subtitle="避免同一人短時間內重複洗版，持續未停自動升級累計提醒">
+          <NumberField
+            label="同人警報冷卻"
+            unit="秒"
+            value={cfg.alerts?.cooldown_seconds ?? null}
+            onChange={(v) => set(["alerts", "cooldown_seconds"], v ?? 0)}
+          />
+          <NumberField
+            label="第二階段累計門檻"
+            unit="秒"
+            value={cfg.alerts?.stage2_seconds ?? null}
+            onChange={(v) => set(["alerts", "stage2_seconds"], v)}
+          />
+          <NumberField
+            label="後續重複提醒"
+            unit="分鐘"
+            value={cfg.alerts?.repeat_minutes}
+            onChange={(v) => set(["alerts", "repeat_minutes"], v)}
+          />
           <div className="border-t border-zinc-100 pt-2">
             <SwitchRow
               label="啟用 Telegram 通知"
@@ -274,7 +297,7 @@ export default function SettingsPage() {
               className="w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 text-sm text-zinc-900 outline-none focus:border-zinc-900"
             >
               <option value="none">未串接（每次進場皆標無刷卡）</option>
-              <option value="door_api">門禁系統 API（/admin/logs）</option>
+              <option value="door_api">門禁唯讀 API（/api/door/recent-unlocks）</option>
               <option value="file">本機模擬檔</option>
             </select>
           </label>
@@ -287,7 +310,7 @@ export default function SettingsPage() {
         </div>
         {cfg.zones?.swipe_source?.type === "door_api" && (
           <TextField
-            label="門禁 API 網址（帳密設在 .env 的 DOOR_ADMIN_USERNAME / PASSWORD）"
+            label="門禁 API 網址（唯讀 Token 設在 .env 的 DOOR_READONLY_TOKEN）"
             value={cfg.door_api?.base_url ?? ""}
             onChange={(v) => set(["door_api", "base_url"], v)}
             placeholder="http://<door>:<port>"

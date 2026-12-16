@@ -99,7 +99,8 @@ class BehaviorTimer:
         for number, per_behavior in results.items():
             ident = (identities or {}).get(number, f"no:{number}")
             for code, (active, conf) in per_behavior.items():
-                if not active:
+                limit = thresholds.get(code)
+                if not active or limit is None:
                     continue
                 key = (number, code)
                 ep = self._episodes.get(key)
@@ -125,9 +126,6 @@ class BehaviorTimer:
                     self._history[hkey].last_active = now
 
                 dur = ep.duration()
-                limit = thresholds.get(code)
-                if limit is None:
-                    continue
 
                 # 第一階段：首次達門檻
                 if ep.stage == 0 and dur >= limit:

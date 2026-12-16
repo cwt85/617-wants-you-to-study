@@ -6,6 +6,7 @@ from conftest import person, upright
 
 from vision.track import Disappeared
 from vision.zones import (
+    DoorApiSwipeSource,
     EntranceCounter,
     EntryFrameBuffer,
     FileSwipeSource,
@@ -119,3 +120,30 @@ def test_entry_frame_buffer_picks_two_sharp_spaced_frames():
     assert len(pair) == 2
     assert np.array_equal(pair[0], sharp1)
     assert np.array_equal(pair[1], sharp2)
+
+
+def test_door_api_swipe_source_and_held_open():
+    """門禁唯讀 API：上鎖時照刷卡比對；門常開（door_unlocked=True）時不誤報闖空門。"""
+
+    class FakeDoorClient:
+        configured = True
+
+        def __init__(self, unlocked: bool, swipes: list[float]):
+            self.unlocked = unlocked
+            self.swipes = swipes
+
+        def recent_unlock_status(self, seconds: int = 120):
+            return self.unlocked, self.swipes
+
+    # 上鎖狀態、有 1 筆刷卡（t=95）→ 第 1 人合法，第 2 人尾隨未刷卡
+    src_locked = DoorApiSwipeSource(FakeDoorClient(False, [95.0]), cache_seconds=0)
+    d = IntrusionDetector(src_locked, window_before=60, window_after=10)
+    d.add_entry(ZoneEvent("in", 1, 100.0))
+    d.add_entry(ZoneEvent("in", 2, 102.0))
+    assert [e.number for e in d.check(115.0)] == [2]
+
+    # 常開免刷卡狀態（door_unlocked=True）、無刷卡紀錄 → 應放行不報闖空門
+    src_open = DoorApiSwipeSource(FakeDoorClient(True, []), cache_seconds=0)
+    d_open = IntrusionDetector(src_open, window_before=60, window_after=10)
+    d_open.add_entry(ZoneEvent("in", 3, 200.0))
+    assert d_open.check(215.0) == []

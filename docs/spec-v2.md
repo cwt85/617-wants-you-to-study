@@ -35,11 +35,12 @@
 
 - 畫面有人時，每 `vlm.interval_seconds`（預設 `8` 秒）在背景執行緒送出標註 `#編號` 的畫面（`enable_thinking: false`，`temperature: 0.1`）；上一輪尚未回傳時跳過本輪，不排隊。
 - 模型回傳 JSON：`{"#編號": {"activity": "類別", "detail": "2~6字簡短動作詞"}}`，`detail` 禁止完整句子與標點符號。
-- **白名單類別（放過、不計時）**：
-  - `working`（或 `studying`）：用電腦、寫程式、看書、寫字
+- **白名單類別（視為正常，不計時）**：
+  - `working`（或 `studying`）：坐直面向桌面或前方（用電腦、寫程式、看書、寫字；即使螢幕或書本落在畫面邊緣外，只要坐直且沒在滑手機或仰躺皆視為正常）
+  - `idle_at_computer`：坐直在位置上且無滑手機、趴睡或仰躺
   - `walking`：走動、剛進門穿脫鞋、站著整理物品或準備離開
   - `other`：畫面昏暗、被遮擋或看不清楚
-- **非白名單類別（一律累計至 `B0`）**：`phone`、`sleeping`、`lying`、`gamepad`、`computer_game`、`idle_at_computer`、`talking`。統一累計至 `B0`，不因相鄰兩輪類別字眼跳動而歸零讀條。
+- **非白名單類別（明確摸魚行為，統一累計至 `B0`）**：`phone`（滑手機）、`sleeping`（趴睡）、`lying`（仰躺／斜躺／靠椅背休息）、`gamepad`（拿搖桿）、`computer_game`（打遊戲）、`talking`（轉頭聊天）。統一累計至 `B0`，不因相鄰兩輪類別字眼跳動而歸零讀條。
 
 #### 本地姿勢變化保護與平滑讀條
 
@@ -79,7 +80,7 @@
 - **刷卡紀錄來源（`SwipeSource` 可抽換介面）**：
   - `none`：未串接（所有進場皆判為無刷卡紀錄）。
   - `file`：讀取模擬刷卡檔（每行一筆 ISO 8601 時間，檔案異動時自動重讀，供開發與 DEMO 使用）。
-  - `door_api`：透過門禁 HTTP API 唯讀輪詢 `GET /admin/logs`（`action=entry`）與 `GET /admin/door/events`（`remote_unlock` 且 `accepted`），內建快取與重登入機制。正式環境整合須另依上游門禁倉庫規範開 PR 提供獨立唯讀端點。
+  - `door_api`：使用獨立唯讀 Token（`.env` 之 `DOOR_READONLY_TOKEN`）呼叫門禁唯讀端點 `GET /api/door/recent-unlocks?seconds=120`，取得 `door_unlocked`（是否常開）與刷卡／遠端開門時間戳（不含個資、不需管理員帳密）；當 `door_unlocked` 為 `true` 時自動放行不誤報闖空門。
 - **進場雙清晰截圖機制（`EntryFrameBuffer`）**：
   - 進場事件建立後，於接下來 `intrusion_capture_seconds`（預設 `4` 秒）內持續緩衝該人員出現的原始畫面。
   - 針對每張畫面內該人員框計算 Laplacian 方差銳利度（並依框完整度與是否已偵測到人臉加權）。
