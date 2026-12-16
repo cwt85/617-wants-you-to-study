@@ -190,6 +190,7 @@ export default function PeoplePage() {
         <Lightbox
           items={lightbox.items}
           index={lightbox.index}
+          variant="face"
           onClose={() => setLightbox(null)}
           onNavigate={(idx) => setLightbox((prev) => (prev ? { ...prev, index: idx } : null))}
         />

@@ -53,9 +53,9 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-dvh pb-20 sm:pb-8">
-      <header className="sticky top-0 z-40 border-b border-zinc-200 bg-white/95 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-2.5 sm:px-5">
+    <div className="min-h-dvh pt-14 pb-20 sm:pb-8">
+      <header className="fixed inset-x-0 top-0 z-40 h-14 border-b border-zinc-200 bg-white/95 backdrop-blur">
+        <div className="mx-auto flex h-full max-w-7xl items-center justify-between gap-4 px-4 sm:px-5">
           <a href="#live" className="text-base font-semibold tracking-tight text-zinc-900">
             MOLi monitor
           </a>

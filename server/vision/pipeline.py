@@ -483,8 +483,15 @@ class Pipeline:
             info += "  [DARK PAUSED]"
         if self.counter.enabled:
             info += f"  in {self.counter.count_in} out {self.counter.count_out}  room {self.counter.occupancy}"
-        cv2.putText(out, info, (10, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4)
-        cv2.putText(out, info, (10, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+        (tw, th), baseline = cv2.getTextSize(info, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+        pad = 6
+        bx1, by1 = 8, max(0, h - th - baseline - pad * 2 - 6)
+        bx2, by2 = min(w, bx1 + tw + pad * 2), h - 6
+        roi = out[by1:by2, bx1:bx2]
+        if roi.size > 0:
+            out[by1:by2, bx1:bx2] = cv2.addWeighted(np.zeros_like(roi), 0.55, roi, 0.45, 0)
+        cv2.putText(out, info, (bx1 + pad, by2 - baseline - pad + 1),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA)
         return out
 
     def _publish(self, annotated: np.ndarray, people: list[Person], size: tuple[int, int], now: float) -> None:
