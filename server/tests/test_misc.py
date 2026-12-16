@@ -26,8 +26,10 @@ def test_parse_vlm_response():
 
 
 def test_behavior_message():
-    assert behavior_message("#3", "滑手機", "靠在椅背上用手機看影片", 185) == "#3 靠在椅背上用手機看影片，已 3 分鐘"
-    assert behavior_message("#1", "趴睡", None, 61) == "#1 趴睡，已 1 分鐘"
+    assert behavior_message("#3", "滑手機", "滑手機。", 185) == "劉怡欣叫#3不要再滑手機 已3分鐘"
+    assert behavior_message("小明", "摸魚", "正在躺著，。", 12) == "劉怡欣叫小明不要再躺著 已12秒"
+    assert behavior_message("#1", "摸魚", "戴著帽子坐在椅子上面向桌子但沒有明顯操作電腦或讀書的動作。", 61) == "劉怡欣叫#1不要再摸魚 已1分鐘"
+    assert behavior_message("#1", "趴睡", None, 61) == "劉怡欣叫#1不要再趴睡 已1分鐘"
 
 
 def test_deep_merge():

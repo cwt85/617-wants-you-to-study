@@ -45,17 +45,17 @@ ACTIVITIES = {
 # 白名單：這些類別不觸發「沒在讀書（B0）」警報
 WHITELIST_ACTIVITIES = frozenset({"working", "studying", "walking", "other"})
 
-# 動作中文短稱（給畫面與網頁讀條提示用）
+# 動作中文短稱（給畫面與警報簡短動作詞用，不含標點）
 ACTIVITY_LABELS = {
-    "working": "讀書／用電腦",
-    "studying": "讀書／用電腦",
+    "working": "讀書用電腦",
+    "studying": "讀書用電腦",
     "walking": "走動",
     "phone": "滑手機",
     "sleeping": "趴睡",
-    "lying": "躺臥",
+    "lying": "躺著",
     "gamepad": "拿搖桿",
     "computer_game": "打遊戲",
-    "idle_at_computer": "發呆沒讀書",
+    "idle_at_computer": "摸魚",
     "talking": "聊天",
     "other": "看不清",
 }
@@ -69,8 +69,9 @@ PROMPT = (
     "1. 只要在看電腦、敲鍵盤、看書或寫字，就填 working。\n"
     "2. 只要剛進門、正在走動、彎腰穿脫鞋或搬東西，就填 walking。\n"
     "3. 畫面昏暗、只有雜物或看不清楚動作，一律填 other，不要猜測。\n"
-    "4. 只回傳 JSON，不要其他文字，格式："
-    '{"#編號": {"activity": "類別", "detail": "一句簡短繁體中文描述"}}。'
+    "4. detail 只能填 2 到 6 個字的簡短動作詞（例如：滑手機、躺著、趴睡、摸魚、發呆、聊天、打遊戲），不要寫完整句子，不要有任何全形或半形標點符號（不可有逗號與句號）。\n"
+    "5. 只回傳 JSON，不要其他文字，格式："
+    '{"#編號": {"activity": "類別", "detail": "簡短動作詞"}}'
 )
 
 

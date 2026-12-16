@@ -249,6 +249,11 @@ def _validate(patch: dict) -> None:
     for key in ("fps", "grace_seconds", "track_lost_seconds"):
         if key in analysis and (not isinstance(analysis[key], (int, float)) or analysis[key] <= 0):
             raise HTTPException(400, f"analysis.{key} 必須是正數")
+    alerts = patch.get("alerts") or {}
+    for key in ("cooldown_seconds", "stage2_seconds", "repeat_minutes"):
+        val = alerts.get(key)
+        if val is not None and (not isinstance(val, (int, float)) or val < 0):
+            raise HTTPException(400, f"alerts.{key} 必須是非負數字或 null")
 
 
 def _lazy_app():

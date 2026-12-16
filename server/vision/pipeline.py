@@ -79,7 +79,12 @@ class Pipeline:
 
         self.numberer = DailyNumberer(cfg.get("analysis.track_lost_seconds", 10), cfg.get("timezone"))
         self.features = FeatureExtractor(cfg.get("rules"))
-        self.timer = BehaviorTimer(cfg.get("analysis.grace_seconds", 5), cfg.get("alerts.repeat_minutes", 5) * 60)
+        self.timer = BehaviorTimer(
+            cfg.get("analysis.grace_seconds", 5),
+            cfg.get("alerts.repeat_minutes", 5) * 60,
+            float(cfg.get("alerts.cooldown_seconds", 60) or 0),
+            float(cfg.get("alerts.stage2_seconds", 60) or 0),
+        )
         self.vlm = VlmDescriber(cfg.get("vlm"), Config.secret("VLM_API_KEY"))
         self.face_store = FaceStore(store, cfg.get("faces.max_samples", 30))
         self.faces = FaceIdentifier(cfg.get("faces"), self.face_store, on_identified=self._on_face_identified)
@@ -141,6 +146,8 @@ class Pipeline:
         self.features.update_rules(self.rules)
         self.timer.grace = float(self.cfg.get("analysis.grace_seconds", 5))
         self.timer.repeat = float(self.cfg.get("alerts.repeat_minutes", 5)) * 60
+        self.timer.cooldown = float(self.cfg.get("alerts.cooldown_seconds", 60) or 0)
+        self.timer.stage2 = float(self.cfg.get("alerts.stage2_seconds", 60) or 0)
         self.numberer.lost_seconds = float(self.cfg.get("analysis.track_lost_seconds", 10))
         self.min_brightness = float(self.cfg.get("analysis.min_brightness", 0) or 0)
         self.vlm.update_config(self.cfg.get("vlm"))
@@ -250,6 +257,7 @@ class Pipeline:
             self.counter.reset()
             self.features.forget()
             self.faces.reset()
+            self.timer.reset_history()
             self._vlm_anchors.clear()
 
         # 2.5) 人臉歸人：認出來的人，畫面和事件改用名字或代號
@@ -281,11 +289,13 @@ class Pipeline:
         )
         self.vlm.maybe_submit(frame.image, people, now, urgent=urgent)
 
-        # 5) 行為判定與計時
+        # 5) 行為判定與計時（同一人優先以人臉 id 共用冷卻與第二階段累計）
         results: dict[int, dict[str, tuple[bool, float]]] = {}
+        identities: dict[int, str] = {}
         for p in people:
             results[p.number] = behaviors.evaluate_all(feats[p.number], self.rules)
-        timer_events = self.timer.step(now, results, self.thresholds)
+            identities[p.number] = f"face:{p.face_id}" if p.face_id is not None else f"no:{p.number}"
+        timer_events = self.timer.step(now, results, self.thresholds, identities=identities)
 
         ongoing = self.timer.ongoing(now)
         for p in people:
@@ -348,10 +358,15 @@ class Pipeline:
     def _handle_timer_event(self, ev: TimerEvent, image: np.ndarray | None, now: float,
                             person: Person | None = None) -> None:
         ep = ev.episode
-        name = behaviors.NAMES.get(ep.code, ep.code)
+        vlm_res = self.vlm.get(ep.number, now)
+        name = (
+            ACTIVITY_LABELS.get(vlm_res.activity, "摸魚")
+            if ep.code == "B0" and vlm_res is not None
+            else behaviors.NAMES.get(ep.code, ep.code)
+        )
         # 有命名用名字，沒命名用編號（含代號）
         label = (person.name or person.label) if person else f"#{ep.number}"
-        description = self._describe(ep.number, now)
+        description = vlm_res.detail if vlm_res and vlm_res.detail else None
         evidence = self._evidence_image(ep.code, ep.number, image, now)
 
         if ev.action == Action.TRIGGER:
@@ -369,6 +384,15 @@ class Pipeline:
             if ep.event_id is not None:
                 self.store.update_behavior(ep.event_id, duration=ev.duration, confidence=ep.confidence,
                                            description=description, alert_sent=True)
+            else:
+                # 延續自冷卻期後進入第二階段：補開一筆資料庫紀錄與截圖
+                snapshot = self.store.save_snapshot(evidence, now, f"{ep.code}_{ep.number}") if evidence is not None else None
+                ep.event_id = self.store.open_behavior(
+                    start=ep.start, person_no=ep.number, person_name=person.name if person else None,
+                    face_person_id=person.face_id if person else None, behavior=ep.code, duration=ev.duration,
+                    confidence=ep.confidence, description=description, snapshot=snapshot,
+                )
+                ep.extra["db_refreshed"] = now
             if evidence is not None:
                 self.notifier.send_photo(evidence, behavior_message(label, name, description, ev.duration))
 

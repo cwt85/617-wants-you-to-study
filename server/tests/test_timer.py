@@ -73,3 +73,76 @@ def test_end_all():
     ended = timer.end_all()
     assert len(ended) == 1 and ended[0].action == Action.END
     assert timer.ongoing(12) == {}
+
+
+def test_stage2_escalation_continuous():
+    """第一階段 12 秒觸發後，持續不停到 60 秒進入第二階段（已1分鐘），之後依 repeat 提醒。"""
+    timer = BehaviorTimer(grace_seconds=5, repeat_seconds=300, cooldown_seconds=60, stage2_seconds=60)
+    th = {"B0": 12.0}
+    fired = []
+    for t in range(0, 365):
+        for ev in timer.step(float(t), {1: {"B0": (True, 0.85)}}, th):
+            fired.append((t, ev.action, int(ev.duration)))
+    assert fired == [
+        (12, Action.TRIGGER, 12),
+        (60, Action.REPEAT, 60),
+        (360, Action.REPEAT, 360),
+    ]
+
+
+def test_cooldown_prevents_spam_and_continues_to_stage2():
+    """12 秒觸發後中斷 15 秒再摸魚：在冷卻期內不重發「已12秒」，改延續累計到 60 秒發第二階段。"""
+    timer = BehaviorTimer(grace_seconds=5, repeat_seconds=300, cooldown_seconds=60, stage2_seconds=60)
+    th = {"B0": 12.0}
+    fired = []
+    # 0..14s 摸魚（12s 觸發第一階段）；15..30s 中斷（超過 grace=5s，但在 cooldown=60s 內）；31..65s 又繼續摸魚
+    for t in range(0, 66):
+        active = t <= 14 or t >= 31
+        for ev in timer.step(float(t), {1: {"B0": (active, 0.85)}}, th):
+            fired.append((t, ev.action, int(ev.duration)))
+    assert fired == [
+        (12, Action.TRIGGER, 12),
+        (20, Action.END, 14),
+        (60, Action.REPEAT, 60),
+    ]
+
+
+def test_cooldown_tracks_same_face_across_number_change():
+    """同一個人跟丟換編號（#1 -> #2），只要人臉識別鍵相同（face:7），冷卻內仍不重複洗版。"""
+    timer = BehaviorTimer(grace_seconds=5, repeat_seconds=300, cooldown_seconds=60, stage2_seconds=60)
+    th = {"B0": 12.0}
+    fired = []
+    for t in range(0, 15):
+        for ev in timer.step(float(t), {1: {"B0": (True, 0.85)}}, th, identities={1: "face:7"}):
+            fired.append((t, ev.episode.number, ev.action, int(ev.duration)))
+    # 消失 10 秒後以新編號 #2 重新出現（同一個人 face:7）
+    for t in range(15, 25):
+        timer.step(float(t), {}, th)
+    for t in range(25, 65):
+        for ev in timer.step(float(t), {2: {"B0": (True, 0.85)}}, th, identities={2: "face:7"}):
+            fired.append((t, ev.episode.number, ev.action, int(ev.duration)))
+    assert fired == [
+        (12, 1, Action.TRIGGER, 12),
+        (60, 2, Action.REPEAT, 60),
+    ]
+
+
+def test_cooldown_resets_after_behaving():
+    """安分超過冷卻時間（> 60 秒）後再次摸魚，才重新從第一階段（12 秒）起算。"""
+    timer = BehaviorTimer(grace_seconds=5, repeat_seconds=300, cooldown_seconds=60, stage2_seconds=60)
+    th = {"B0": 12.0}
+    fired = []
+    for t in range(0, 14):
+        for ev in timer.step(float(t), {1: {"B0": (True, 0.85)}}, th):
+            fired.append((t, ev.action, int(ev.duration)))
+    # 安分 75 秒（14..89s）
+    for t in range(14, 90):
+        timer.step(float(t), {1: {"B0": (False, 0.0)}}, th)
+    # 90s 重新開始摸魚 → 102s 應重新觸發第一階段（12 秒）
+    for t in range(90, 105):
+        for ev in timer.step(float(t), {1: {"B0": (True, 0.85)}}, th):
+            fired.append((t, ev.action, int(ev.duration)))
+    assert fired == [
+        (12, Action.TRIGGER, 12),
+        (102, Action.TRIGGER, 12),
+    ]

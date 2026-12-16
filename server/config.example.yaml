@@ -93,7 +93,9 @@ zones:
 alerts:
   telegram:
     enabled: false         # TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID 放在 .env
-  repeat_minutes: 5
+  cooldown_seconds: 60     # 同人警報冷卻秒數（短時間內再摸魚不洗版，並延續累計時間）
+  stage2_seconds: 60       # 第二階段累計門檻秒數（例如滿 60 秒提醒「已1分鐘」；0/null = 停用）
+  repeat_minutes: 5        # 第二階段後仍未停止，每隔幾分鐘再提醒一次
 
 door_api:
   enabled: false

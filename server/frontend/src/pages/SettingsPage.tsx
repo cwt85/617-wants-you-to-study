@@ -194,7 +194,11 @@ export default function SettingsPage() {
           <NumberField label="目標分析張數" unit="張／秒" step={0.5} value={cfg.analysis?.fps} onChange={(v) => set(["analysis", "fps"], v)} />
           <NumberField label="行為中斷容忍" unit="秒" step={0.5} value={cfg.analysis?.grace_seconds} onChange={(v) => set(["analysis", "grace_seconds"], v)} />
           <NumberField label="追蹤跟丟容忍" unit="秒" step={0.5} value={cfg.analysis?.track_lost_seconds} onChange={(v) => set(["analysis", "track_lost_seconds"], v)} />
-          <NumberField label="未停止時重複提醒" unit="分鐘" value={cfg.alerts?.repeat_minutes} onChange={(v) => set(["alerts", "repeat_minutes"], v)} />
+          <div className="border-t border-zinc-100 pt-2 space-y-2.5">
+            <NumberField label="同人警報冷卻" unit="秒" value={cfg.alerts?.cooldown_seconds ?? null} onChange={(v) => set(["alerts", "cooldown_seconds"], v ?? 0)} />
+            <NumberField label="第二階段累計門檻" unit="秒" value={cfg.alerts?.stage2_seconds ?? null} onChange={(v) => set(["alerts", "stage2_seconds"], v)} />
+            <NumberField label="後續重複提醒" unit="分鐘" value={cfg.alerts?.repeat_minutes} onChange={(v) => set(["alerts", "repeat_minutes"], v)} />
+          </div>
           <div className="border-t border-zinc-100 pt-2">
             <SwitchRow
               label="啟用 Telegram 通知"

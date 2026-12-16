@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from concurrent.futures import ThreadPoolExecutor
 
 import cv2
@@ -23,11 +24,27 @@ log = logging.getLogger(__name__)
 API_PHOTO = "https://api.telegram.org/bot{token}/sendPhoto"
 API_MEDIA_GROUP = "https://api.telegram.org/bot{token}/sendMediaGroup"
 
+_PUNCT_RE = re.compile(r"[，。、！？；：,.!?;:\s]+")
+
+
+def _short_action(description: str | None, fallback: str) -> str:
+    """清理動作文字：移除全形/半形標點與「正在」前綴；若模型仍回長句則改用簡短類別詞。"""
+    clean_fallback = _PUNCT_RE.sub("", fallback) or "摸魚"
+    if not description:
+        return clean_fallback
+    text = _PUNCT_RE.sub("", description)
+    for prefix in ("正在", "似乎正在", "疑似在", "似乎在", "一直在", "持續"):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    if not text or len(text) > 10:
+        return clean_fallback
+    return text
+
 
 def behavior_message(label: str, behavior_name: str, description: str | None, duration: float) -> str:
-    """組警報文字，例如「小明 靠在椅背上用手機看影片，已 12 秒」。"""
-    what = description or behavior_name
-    return f"{label} {what}，已 {format_duration(duration)}"
+    """組簡短警報文字（不含全形逗號與句號），例如「劉怡欣叫小明不要再滑手機 已 12 秒」。"""
+    what = _short_action(description, behavior_name)
+    return f"劉怡欣叫{label}不要再{what} 已{format_duration(duration).replace(' ', '')}"
 
 
 class TelegramNotifier:
