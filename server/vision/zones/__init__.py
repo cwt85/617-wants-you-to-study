@@ -1,22 +1,27 @@
-"""入口區、進出計數、闖空門偵測（規格 2.4）。
+"""入口區、進出計數、闖空門偵測與進場雙清晰截圖挑選（規格 2.4）。
 
-鏡頭拍不到門，但拍得到門附近，所以在畫面上框一塊「入口區」：
+流程：
 - 進場：人從入口區走進室內（狀態 入口區 → 室內）。
 - 離場：人從室內走進入口區後消失（追蹤跟丟超過容忍時間，且最後位置在入口區）。
-
-闖空門：進場後，在 [進場前 N 秒, 進場後 M 秒] 內找不到刷卡紀錄 → 警報。
-因為刷卡可能比人晚一點被記錄，所以進場後要等 M 秒才下結論。
-刷卡來源做成可抽換介面（SwipeSource），開發時讀模擬檔。
+- 進場後 3~4 秒內持續緩衝該人員畫面，計算銳利度（Laplacian 方差）。
+- 等 window_after 秒檢查刷卡紀錄（檔案模擬或門禁 HTTP API）：
+  - 有刷卡 → 丟棄緩衝畫面。
+  - 無刷卡 → 挑出時間間隔至少 min_gap_seconds、最不糊的 2 張圖發群組警報。
 """
 
 from __future__ import annotations
 
 import logging
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+import cv2
+import numpy as np
+
+from ..door import DoorClient
 from ..track import Disappeared
 from ..types import Person
 
@@ -114,6 +119,97 @@ class EntranceCounter:
         self.count_out = 0
 
 
+# ---------- 進場雙清晰截圖挑選 ----------
+
+def sharpness_score(image: np.ndarray, box: tuple[float, float, float, float] | None = None) -> float:
+    """用 Laplacian 方差評估清晰度；有提供人員框時只評估該人員區域，並獎勵較完整的身形。"""
+    h, w = image.shape[:2]
+    region = image
+    completeness = 1.0
+    if box is not None:
+        x1 = max(0, int(box[0]))
+        y1 = max(0, int(box[1]))
+        x2 = min(w, int(box[2]))
+        y2 = min(h, int(box[3]))
+        if x2 - x1 >= 16 and y2 - y1 >= 16:
+            region = image[y1:y2, x1:x2]
+            area_ratio = ((x2 - x1) * (y2 - y1)) / max(float(w * h), 1.0)
+            completeness = min(1.5, 0.7 + area_ratio * 4.0)
+    gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY) if region.ndim == 3 else region
+    var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    return var * completeness
+
+
+@dataclass
+class _EntrySample:
+    timestamp: float
+    score: float
+    image: np.ndarray
+
+
+@dataclass
+class _EntryCapture:
+    person_no: int
+    started_at: float
+    samples: list[_EntrySample] = field(default_factory=list)
+
+
+class EntryFrameBuffer:
+    """進場後在 capture_seconds 內持續收集候選畫面，確認闖空門時挑 2 張時間錯開且最清楚的圖。"""
+
+    def __init__(self, capture_seconds: float = 4.0, sample_gap_seconds: float = 0.35, max_samples: int = 12):
+        self.capture_seconds = capture_seconds
+        self.sample_gap_seconds = sample_gap_seconds
+        self.max_samples = max_samples
+        self._slots: dict[int, _EntryCapture] = {}
+
+    def start(self, row_id: int, person_no: int, ts: float, image: np.ndarray,
+              box: tuple[float, float, float, float] | None = None, has_face: bool = False) -> None:
+        score = sharpness_score(image, box) * (1.25 if has_face else 1.0)
+        self._slots[row_id] = _EntryCapture(
+            person_no=person_no,
+            started_at=ts,
+            samples=[_EntrySample(ts, score, image.copy())],
+        )
+
+    def observe(self, now: float, image: np.ndarray, people_by_no: dict[int, Person]) -> None:
+        """每張畫面呼叫，為仍在收集窗內的進場事件補收候選截圖。"""
+        for slot in self._slots.values():
+            if now - slot.started_at > self.capture_seconds or len(slot.samples) >= self.max_samples:
+                continue
+            if slot.samples and now - slot.samples[-1].timestamp < self.sample_gap_seconds:
+                continue
+            p = people_by_no.get(slot.person_no)
+            if p is None:
+                continue
+            score = sharpness_score(image, p.xyxy) * (1.25 if p.face_id is not None else 1.0)
+            slot.samples.append(_EntrySample(now, score, image.copy()))
+
+    def pop_best_pair(self, row_id: int, min_gap_seconds: float = 1.0) -> list[np.ndarray]:
+        """取出最多 2 張最清晰、且彼此時間盡量錯開的畫面（依時間先後排序）。"""
+        slot = self._slots.pop(row_id, None)
+        if slot is None or not slot.samples:
+            return []
+        samples = slot.samples
+        if len(samples) == 1:
+            return [samples[0].image]
+
+        best1 = max(samples, key=lambda s: s.score)
+        others = [s for s in samples if s is not best1]
+        spaced = [s for s in others if abs(s.timestamp - best1.timestamp) >= min_gap_seconds]
+        if spaced:
+            best2 = max(spaced, key=lambda s: s.score)
+        else:
+            # 若整段進場不到 1 秒，挑與 best1 時間距離最遠的一張避免重複殘影
+            best2 = max(others, key=lambda s: (abs(s.timestamp - best1.timestamp), s.score))
+
+        pair = sorted([best1, best2], key=lambda s: s.timestamp)
+        return [pair[0].image, pair[1].image]
+
+    def prune(self, keep_row_ids: set[int]) -> None:
+        self._slots = {k: v for k, v in self._slots.items() if k in keep_row_ids}
+
+
 # ---------- 刷卡紀錄來源 ----------
 
 class SwipeSource(ABC):
@@ -159,10 +255,49 @@ class FileSwipeSource(SwipeSource):
         return self._cache
 
 
-def create_swipe_source(cfg: dict, base_dir: Path) -> SwipeSource:
-    if cfg.get("type") == "file":
+class DoorApiSwipeSource(SwipeSource):
+    """透過門禁 HTTP API（GET /admin/logs、/admin/door/events）查詢真實刷卡與開門紀錄。"""
+
+    def __init__(self, client: DoorClient, cache_seconds: float = 3.0):
+        self.client = client
+        self.cache_seconds = cache_seconds
+        self._last_fetch = 0.0
+        self._cache: list[float] = []
+        self._warned = False
+
+    def swipes(self) -> list[float]:
+        now = time.monotonic()
+        if now - self._last_fetch < self.cache_seconds:
+            return self._cache
+        self._last_fetch = now
+        if not self.client.configured:
+            if not self._warned:
+                log.warning("門禁刷卡 API 尚未設定完整（請檢查 door_api.base_url 與 .env 的 DOOR_ADMIN_*）")
+                self._warned = True
+            return self._cache
+        try:
+            self._cache = self.client.recent_swipes()
+            self._warned = False
+        except Exception as exc:
+            log.warning("讀取門禁刷卡 API 失敗：%s", exc)
+        return self._cache
+
+
+def create_swipe_source(
+    cfg: dict,
+    base_dir: Path,
+    door_cfg: dict | None = None,
+    door_username: str | None = None,
+    door_password: str | None = None,
+) -> SwipeSource:
+    kind = (cfg or {}).get("type")
+    if kind == "file":
         p = Path(cfg.get("path", "data/swipes.txt"))
         return FileSwipeSource(p if p.is_absolute() else base_dir / p)
+    if kind == "door_api":
+        base_url = (door_cfg or {}).get("base_url") or cfg.get("base_url") or ""
+        client = DoorClient(base_url, door_username, door_password)
+        return DoorApiSwipeSource(client, cache_seconds=float(cfg.get("cache_seconds", 3.0)))
     return NoSwipeSource()
 
 

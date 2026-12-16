@@ -28,22 +28,29 @@ class FakeDetector:
 
 
 class FakeVlm:
-    """被要求確認之後，一律回「滑手機」（結果時間 = 送出的時間）。"""
+    """被要求或定時送出之後，一律回「滑手機」（結果時間 = 送出的時間）。"""
 
     enabled = True
 
     def __init__(self):
         self.urgent_calls = 0
         self.answered_at = None
+        self.invalidated = 0
 
     def maybe_submit(self, image, people, now, urgent=False):
         if urgent:
             self.urgent_calls += 1
+        if self.answered_at is None or now - self.answered_at >= 8.0:
             self.answered_at = now
-        return urgent
+            return True
+        return False
 
     def get(self, number, now):
         return None if self.answered_at is None else VlmResult("phone", "低頭滑手機", self.answered_at)
+
+    def invalidate(self, number):
+        self.invalidated += 1
+        self.answered_at = None
 
     def reset(self):
         pass
@@ -55,7 +62,14 @@ class FakeVlm:
 @pytest.fixture
 def setup(tmp_path):
     cfg_path = tmp_path / "config.yaml"
-    cfg_path.write_text(yaml.safe_dump({"data_dir": str(tmp_path / "data")}), encoding="utf-8")
+    cfg_path.write_text(
+        yaml.safe_dump({
+            "data_dir": str(tmp_path / "data"),
+            "faces": {"enabled": False},
+            "behaviors": {"B0_slacking": None, "B1_phone": 10},
+        }),
+        encoding="utf-8",
+    )
     cfg = Config(cfg_path)
     store = EventStore(cfg.data_dir())
     pipe = Pipeline(cfg, store, detector=FakeDetector())
@@ -63,8 +77,8 @@ def setup(tmp_path):
     return cfg, store, pipe
 
 
-def feed(pipe, seconds, start=1_800_000_000.0, fps=5):
-    image = np.zeros((480, 640, 3), np.uint8)
+def feed(pipe, seconds, start=1_800_000_000.0, fps=5, brightness=120):
+    image = np.full((480, 640, 3), brightness, np.uint8)
     events = []
     for i in range(int(seconds * fps)):
         events += pipe.process(Frame(image=image, timestamp=start + i / fps))
@@ -148,3 +162,92 @@ def test_requires_password(setup):
     cfg, store, pipe = setup
     with pytest.raises(RuntimeError):
         create_app(cfg, pipe, autostart=False, password="")
+
+
+def test_faces_api(setup):
+    cfg, store, pipe = setup
+    fs = pipe.face_store
+    emb = np.ones(128, np.float32) / np.sqrt(128)
+    face = np.zeros((112, 112, 3), np.uint8)
+    a, _ = fs.create_person(1.0)
+    b, _ = fs.create_person(2.0)
+    fs.add_sample(a, 1.0, 0.9, emb, face)
+    fs.add_sample(b, 2.0, 0.8, emb, face)
+
+    client = TestClient(create_app(cfg, pipe, autostart=False, password="pw"))
+    assert client.get("/api/faces").status_code == 401
+    client.post("/api/login", json={"password": "pw"})
+
+    items = client.get("/api/faces").json()["items"]
+    assert len(items) == 2
+    photo = items[0]["photos"][0]["image"]
+    assert client.get(f"/api/face-images/{photo}").status_code == 200
+    assert client.get("/api/face-images/../events.db").status_code == 404
+
+    assert client.patch(f"/api/faces/{a}", json={"name": "小明"}).status_code == 200
+    assert client.post("/api/faces/merge", json={"target": a, "sources": [b]}).status_code == 200
+    items = client.get("/api/faces").json()["items"]
+    assert [(x["display"], x["samples"]) for x in items] == [("小明", 2)]
+    assert client.post("/api/faces/merge", json={"target": a, "sources": [b]}).status_code == 400
+
+    sample = items[0]["photos"][0]["id"]
+    assert client.delete(f"/api/faces/samples/{sample}").status_code == 200
+    assert client.delete(f"/api/faces/{a}").status_code == 200
+    assert client.get("/api/faces").json()["items"] == []
+
+
+def test_dark_frame_skips_detection(setup):
+    """關燈後平均亮度低於 min_brightness，應跳過偵測且不產生人與事件。"""
+    _, store, pipe = setup
+    events = feed(pipe, 2, brightness=5)
+    assert events == []
+    assert pipe.state()["people"] == []
+    assert store.list_behaviors()[0] == 0
+
+
+def test_posture_change_stops_b0_timer(tmp_path):
+    """B0 白名單摸魚計時中，一旦人大幅移動（站起離開）應立刻撤銷 VLM 標籤停止讀條。"""
+
+    class MovingDetector:
+        def __init__(self):
+            self.box = (100.0, 100.0, 220.0, 300.0)
+
+        def detect_people(self, frame):
+            return [person(phone_pose(), track_id=1, number=None, box=self.box)]
+
+        def detect_objects(self, frame):
+            return []
+
+        def reset_tracking(self):
+            pass
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump({
+            "data_dir": str(tmp_path / "data"),
+            "faces": {"enabled": False},
+            "analysis": {"grace_seconds": 1.0},
+            "behaviors": {"B0_slacking": 12, "B1_phone": None},
+        }),
+        encoding="utf-8",
+    )
+    cfg = Config(cfg_path)
+    store = EventStore(cfg.data_dir())
+    det = MovingDetector()
+    pipe = Pipeline(cfg, store, detector=det)
+    vlm = FakeVlm()
+    pipe.vlm = vlm
+    img = np.full((480, 640, 3), 120, np.uint8)
+
+    # 先靜止滑手機 3 秒 → 讀條順利累計
+    for i in range(15):
+        pipe.process(Frame(image=img, timestamp=1000.0 + i * 0.2))
+    assert pipe.state()["people"][0]["behaviors"]["B0"] >= 2.0
+
+    # 人突然大幅移位（站起來走掉）→ 立刻 invalidate VLM 標籤
+    det.box = (400.0, 80.0, 520.0, 380.0)
+    # 停掉 FakeVlm 自動回 phone，模擬下一輪還沒回來
+    vlm.maybe_submit = lambda *a, **k: False
+    pipe.process(Frame(image=img, timestamp=1003.2))
+    assert vlm.invalidated == 1
+    assert vlm.answered_at is None

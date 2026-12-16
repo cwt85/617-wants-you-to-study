@@ -15,29 +15,31 @@ source:
 
 models:
   pose: yolo26n-pose.pt        # 姿態估計 + 內建追蹤
-  objects: yolo26n.pt          # 一般物件偵測（找手機）
-  gamepad: yoloe-26s-seg.pt    # YOLOE 開放詞彙偵測（找遊戲搖桿）
+  objects: null                # 設為 null 停用額外物件模型（省 CPU，改由 VLM 判定）
+  gamepad: null                # 設為 null 停用 YOLOE 搖桿模型（每次省 ~260ms）
   gamepad_prompts: [game controller, gamepad]
   tracker: bytetrack.yaml
   device: cpu
   imgsz: 640
-  conf: 0.35
-  object_every_n: 2            # 每 N 張分析畫面才跑一次手機／搖桿偵測，省 CPU
+  conf: 0.5
+  object_every_n: 2            # 啟用 objects/gamepad 時，每 N 張跑一次
 
 analysis:
   fps: 5                   # 目標每秒分析張數，跑不到會自動降
-  grace_seconds: 10        # 行為中斷幾秒內算同一次事件
+  grace_seconds: 5         # 行為中斷幾秒內算同一次事件
   track_lost_seconds: 10   # 追蹤跟丟幾秒內找回沿用原編號
+  min_brightness: 30       # 畫面平均亮度低於此值視為關燈，暫停偵測（0 = 停用）
 
-behaviors:                 # 門檻秒數
-  B1_phone: 10
-  B2_sleep: 60
-  B3_lying: 60
-  B4_gamepad: 10
-  B5_idle_at_computer: 300
-  B6_computer_game: 300    # 規格待定，先給 5 分鐘
+behaviors:                 # 門檻秒數；null 代表停用
+  B0_slacking: 12          # VLM 白名單排除（非讀書／用電腦、非走動）
+  B1_phone: null
+  B2_sleep: null
+  B3_lying: null
+  B4_gamepad: null
+  B5_idle_at_computer: null
+  B6_computer_game: null
 
-rules:                     # 姿態規則的細部參數（一般不用動）
+rules:                     # 姿態規則與姿勢變化保護參數
   head_down_ratio: -0.15       # (鼻子 y - 肩膀 y) / 肩寬 大於此值算低頭
   hands_near_chest_ratio: 1.2  # 雙手腕到胸口中心的距離 / 肩寬 小於此值算手在胸前
   still_motion_ratio: 0.04     # 關鍵點平均位移 / 框對角線 小於此值算幾乎不動
@@ -46,28 +48,46 @@ rules:                     # 姿態規則的細部參數（一般不用動）
   phone_hands_together_ratio: 0.8  # 兩手腕距離 / 軀幹長 小於此值算雙手靠攏
   phone_hands_reach_ratio: 1.0     # 雙手中點到胸口距離 / 軀幹長 小於此值算在身前
   candidate_window_seconds: 10     # B1、B3 的本地候選在多久內有出現過就算數
-  vlm_confirm_ttl_seconds: 45      # B1、B3 的多模態確認多久內有效
+  vlm_confirm_ttl_seconds: 30      # 多模態結果多久內有效
+  posture_shift_ratio: 0.35        # 框中心移動超過對角線比例 → 視為換動作，立刻停計時
+  posture_height_change_ratio: 0.30 # 框高度變化超過比例（如坐變站）→ 視為換動作，立刻停計時
   object_near_hand_ratio: 1.0  # 手機／搖桿中心到手腕距離 / 肩寬 小於此值算在手邊
+
+faces:                     # 人臉自動歸人；臉部照片與特徵存在 data_dir，不進版控
+  enabled: true
+  model_dir: models          # YuNet 與 SFace 模型，第一次使用時自動下載
+  interval_seconds: 0.5      # 還沒認出的人，每隔幾秒試一次
+  resample_seconds: 10       # 已認出的人，每隔幾秒補存一張樣本
+  det_score: 0.75            # 人臉偵測分數下限；太低會把桌面、雜物當成臉
+  min_face_px: 28            # 原始畫面裡臉寬小於此值就不用
+  min_eye_ratio: 0.3         # 兩眼距離 / 臉寬；低於此值是側臉，不用
+  min_frontal: 0.5           # 鼻子偏離兩眼中線的程度，越接近 1 越正面
+  min_quality: 0.6           # 偵測分數 × 大小 × 正面程度（擋掉暗光低品質雜訊）
+  match_threshold: 0.40      # 餘弦相似度高於此值算同一人
+  max_samples: 30            # 每人最多保留幾張臉部照片
 
 vlm:
   enabled: false
   base_url: http://<vlm-host>/v1
   model: <model-name>      # 金鑰 VLM_API_KEY 放在 .env
-  interval_seconds: 60
+  interval_seconds: 8      # 畫面有人時，每幾秒送一張判斷是否讀書／用電腦
   timeout_seconds: 60
-  result_ttl_seconds: 150  # 多模態結果多久內算有效
-  confirm_min_gap_seconds: 10  # 有 B1、B3 候選時立刻送確認，兩次至少間隔幾秒
-  confirm_refresh_seconds: 20  # 候選持續時，確認結果超過幾秒就再送一次
-  enable_thinking: true    # 開啟較準（約 7 秒／張），關閉較快（約 4 秒／張）
+  result_ttl_seconds: 30   # 多模態結果多久內算有效
+  confirm_min_gap_seconds: 5   # 姿勢剛變動時提早送出，兩次至少間隔幾秒
+  confirm_refresh_seconds: 10
+  enable_thinking: false   # 關閉較快（約 2~4 秒／張），開啟較慢但較細
 
 zones:
   # 入口區多邊形，座標用 0~1 的比例（左上角為 0,0）。空陣列 = 不啟用進出計數
   entrance: []
   swipe_source:
-    type: none             # none | file
+    type: none             # none | file | door_api
     path: data/swipes.txt  # type=file：每行一個 ISO 8601 時間
+    cache_seconds: 3       # type=door_api：輪詢門禁 API 的快取秒數
   swipe_window_before_seconds: 60
-  swipe_window_after_seconds: 15
+  swipe_window_after_seconds: 10
+  intrusion_capture_seconds: 4     # 進場後持續收集幾秒候選截圖
+  intrusion_min_gap_seconds: 1.0   # 抽 2 張清晰截圖時，兩張最少間隔幾秒
   intrusion_alert: false
 
 alerts:

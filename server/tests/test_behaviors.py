@@ -3,9 +3,18 @@
 from conftest import lying_pose, person, phone_pose, sleep_pose, upright
 
 from vision import behaviors
-from vision.behaviors import FeatureExtractor, b1_phone, b2_sleep, b3_lying, b4_gamepad, b5_idle_at_computer, b6_computer_game
+from vision.behaviors import FeatureExtractor, b0_slacking, b1_phone, b2_sleep, b3_lying, b4_gamepad, b5_idle_at_computer, b6_computer_game
 from vision.behaviors.features import PersonFeatures, compute_static
 from vision.types import Box
+
+
+def test_b0_whitelist_exclusion(rules):
+    for ok_act in ("working", "studying", "walking", "other"):
+        assert not b0_slacking.evaluate(PersonFeatures(vlm_activity=ok_act, vlm_age=2.0), rules)[0]
+    for bad_act in ("phone", "sleeping", "lying", "gamepad", "computer_game", "idle_at_computer", "talking"):
+        assert b0_slacking.evaluate(PersonFeatures(vlm_activity=bad_act, vlm_age=2.0), rules)[0]
+    # 過期的 VLM 結果不應繼續成立
+    assert not b0_slacking.evaluate(PersonFeatures(vlm_activity="phone", vlm_age=60.0), rules)[0]
 
 
 def test_upright_triggers_nothing(rules):

@@ -1,13 +1,16 @@
 // 後端 API 的型別與呼叫函式；所有網址都是相對路徑，開發時由 Vite proxy 轉給 FastAPI
 
-export type BehaviorCode = "B1" | "B2" | "B3" | "B4" | "B5" | "B6";
+export type BehaviorCode = "B0" | "B1" | "B2" | "B3" | "B4" | "B5" | "B6";
 
 export interface LivePerson {
   number: number;
   label: string;
   name: string | null;
+  face_id: number | null;
   box: [number, number, number, number];
   behaviors: Partial<Record<BehaviorCode, number>>; // 行為代號 → 已持續秒數
+  activity?: string | null;
+  activity_detail?: string | null;
 }
 
 export interface LiveState {
@@ -49,6 +52,22 @@ export interface ZoneEvent {
   direction: "in" | "out";
   intrusion: boolean;
   snapshot: string | null;
+}
+
+export interface FacePhoto {
+  id: number;
+  image: string;
+}
+
+export interface FacePerson {
+  id: number;
+  code: string; // P001
+  name: string | null;
+  display: string; // 有名字用名字，否則用代號
+  samples: number;
+  created_at: string;
+  last_seen: string | null;
+  photos: FacePhoto[];
 }
 
 export interface Page<T> {
@@ -93,6 +112,16 @@ export const api = {
     return request<Page<BehaviorEvent>>(`/api/events?${q}`);
   },
   zoneEvents: (limit = 50, offset = 0) => request<Page<ZoneEvent>>(`/api/zone-events?limit=${limit}&offset=${offset}`),
+  faces: () => request<{ enabled: boolean; items: FacePerson[] }>("/api/faces"),
+  renameFace: (id: number, name: string) =>
+    request<{ ok: boolean }>(`/api/faces/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    }),
+  mergeFaces: (target: number, sources: number[]) => request<{ ok: boolean }>("/api/faces/merge", postJson({ target, sources })),
+  deleteFace: (id: number) => request<{ ok: boolean }>(`/api/faces/${id}`, { method: "DELETE" }),
+  deleteFaceSample: (id: number) => request<{ ok: boolean }>(`/api/faces/samples/${id}`, { method: "DELETE" }),
   config: () => request<AppConfig>("/api/config"),
   saveConfig: (patch: AppConfig) =>
     request<AppConfig>("/api/config", {
@@ -103,6 +132,11 @@ export const api = {
 };
 
 export const snapshotUrl = (rel: string) => `/api/snapshots/${rel}`;
+export const faceImageUrl = (rel: string) => `/api/face-images/${rel}`;
+
+// 事件上顯示的人：認出臉就顯示「名字 #編號」，否則只有編號
+export const who = (e: { person_name: string | null; person_no: number }) =>
+  e.person_name ? `${e.person_name} #${e.person_no}` : `#${e.person_no}`;
 
 // 顯示一律用台北時間（資料庫存 UTC）
 const fmt = new Intl.DateTimeFormat("zh-TW", {

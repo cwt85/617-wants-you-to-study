@@ -1,26 +1,32 @@
-// 外框、登入判斷與頁籤切換。頁面不多，用網址的 #hash 切換就好，不另外裝路由套件
+// 外框、登入判斷與頁籤切換
 import { useEffect, useState } from "react";
 import { api, UNAUTHORIZED_EVENT } from "./api";
+import { IconActivity, IconLogOut, IconSettings, IconUsers, IconVideo } from "./components/Icons";
 import LoginPage from "./pages/LoginPage";
 import LivePage from "./pages/LivePage";
 import EventsPage from "./pages/EventsPage";
 import SettingsPage from "./pages/SettingsPage";
+import PeoplePage from "./pages/PeoplePage";
 
 const TABS = [
-  { id: "live", label: "即時畫面" },
-  { id: "events", label: "事件紀錄" },
-  { id: "settings", label: "設定" },
+  { id: "live", label: "即時畫面", shortLabel: "即時", icon: IconVideo },
+  { id: "events", label: "事件紀錄", shortLabel: "事件", icon: IconActivity },
+  { id: "people", label: "人員", shortLabel: "人員", icon: IconUsers },
+  { id: "settings", label: "設定", shortLabel: "設定", icon: IconSettings },
 ] as const;
+
 type TabId = (typeof TABS)[number]["id"];
 
-function currentTab(): TabId {
-  const hash = window.location.hash.replace("#", "");
-  return (TABS.find((t) => t.id === hash)?.id ?? "live") as TabId;
+function parseHash(): { tab: TabId; sub?: string } {
+  const raw = window.location.hash.replace(/^#/, "");
+  const [base, sub] = raw.split("/");
+  const match = TABS.find((t) => t.id === base)?.id ?? "live";
+  return { tab: match, sub };
 }
 
 export default function App() {
-  const [authed, setAuthed] = useState<boolean | null>(null); // null = 確認中
-  const [tab, setTab] = useState<TabId>(currentTab);
+  const [authed, setAuthed] = useState<boolean | null>(null);
+  const [route, setRoute] = useState(parseHash);
 
   useEffect(() => {
     api
@@ -32,9 +38,8 @@ export default function App() {
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
   }, []);
 
-  // 使用者按瀏覽器上一頁／下一頁時同步頁籤
   useEffect(() => {
-    const onHash = () => setTab(currentTab());
+    const onHash = () => setRoute(parseHash());
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
@@ -48,46 +53,67 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen pb-16 sm:pb-0">
-      <header className="sticky top-0 z-40 bg-slate-900 text-white shadow">
-        <div className="mx-auto flex max-w-7xl items-center gap-4 px-4 py-2.5">
-          <h1 className="text-base font-bold tracking-wide sm:text-lg">MOLi 行為偵測</h1>
-          <nav className="hidden gap-1 sm:flex">
-            {TABS.map((t) => (
-              <a
-                key={t.id}
-                href={`#${t.id}`}
-                className={`rounded-md px-3 py-1.5 text-sm transition ${
-                  tab === t.id ? "bg-white text-slate-900" : "text-slate-300 hover:bg-slate-700"
-                }`}
-              >
-                {t.label}
-              </a>
-            ))}
+    <div className="min-h-dvh pb-20 sm:pb-8">
+      <header className="sticky top-0 z-40 border-b border-zinc-200 bg-white/95 backdrop-blur">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-2.5 sm:px-5">
+          <a href="#live" className="text-base font-semibold tracking-tight text-zinc-900">
+            MOLi monitor
+          </a>
+
+          <nav className="hidden items-center gap-1 rounded-lg bg-zinc-100 p-1 sm:flex">
+            {TABS.map((t) => {
+              const Icon = t.icon;
+              const active = route.tab === t.id;
+              return (
+                <a
+                  key={t.id}
+                  href={`#${t.id}`}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                    active ? "bg-white text-zinc-900 shadow-xs" : "text-zinc-600 hover:text-zinc-900"
+                  }`}
+                >
+                  <Icon className="h-4 w-4" />
+                  {t.label}
+                </a>
+              );
+            })}
           </nav>
-          <button onClick={logout} className="ml-auto rounded-md px-3 py-1.5 text-sm text-slate-300 hover:bg-slate-700">
-            登出
+
+          <button
+            onClick={logout}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-50 hover:text-zinc-900 sm:text-sm"
+          >
+            <IconLogOut className="h-3.5 w-3.5" />
+            <span>登出</span>
           </button>
         </div>
       </header>
 
-      <main className="mx-auto max-w-7xl p-3 sm:p-4">
-        {tab === "live" && <LivePage />}
-        {tab === "events" && <EventsPage />}
-        {tab === "settings" && <SettingsPage />}
+      <main className="mx-auto max-w-7xl px-3 py-4 sm:px-5 sm:py-5">
+        {route.tab === "live" && <LivePage />}
+        {route.tab === "events" && <EventsPage initialKind={route.sub === "zone" ? "zone" : "behavior"} />}
+        {route.tab === "people" && <PeoplePage />}
+        {route.tab === "settings" && <SettingsPage />}
       </main>
 
-      {/* 手機：頁籤放在底部，單手好按 */}
-      <nav className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-3 border-t border-slate-200 bg-white pb-[env(safe-area-inset-bottom)] sm:hidden">
-        {TABS.map((t) => (
-          <a
-            key={t.id}
-            href={`#${t.id}`}
-            className={`py-3 text-center text-sm ${tab === t.id ? "font-semibold text-slate-900" : "text-slate-400"}`}
-          >
-            {t.label}
-          </a>
-        ))}
+      {/* 手機底部導覽 */}
+      <nav className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-4 border-t border-zinc-200 bg-white pb-[env(safe-area-inset-bottom)] sm:hidden">
+        {TABS.map((t) => {
+          const Icon = t.icon;
+          const active = route.tab === t.id;
+          return (
+            <a
+              key={t.id}
+              href={`#${t.id}`}
+              className={`flex flex-col items-center justify-center gap-0.5 py-2 text-[11px] font-medium transition ${
+                active ? "text-zinc-900" : "text-zinc-400"
+              }`}
+            >
+              <Icon className="h-5 w-5" />
+              <span>{t.shortLabel}</span>
+            </a>
+          );
+        })}
       </nav>
     </div>
   );

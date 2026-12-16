@@ -19,7 +19,7 @@ from typing import Any
 
 import anyio
 from fastapi import Body, FastAPI, HTTPException, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -139,6 +139,48 @@ def create_app(cfg: Config | None = None, pipeline: Pipeline | None = None, auto
             raise HTTPException(404, "找不到截圖")
         return FileResponse(path, media_type="image/jpeg")
 
+    # ---------- 人員（人臉歸人） ----------
+    faces = pipeline.face_store
+
+    @app.get("/api/faces")
+    def list_faces():
+        return {"enabled": pipeline.faces.enabled, "items": faces.list_people()}
+
+    @app.patch("/api/faces/{person_id}")
+    def rename_face(person_id: int, body: FaceRename):
+        if not faces.rename(person_id, body.name):
+            raise HTTPException(404, "找不到這個人")
+        pipeline.faces.reload()
+        return {"ok": True}
+
+    @app.post("/api/faces/merge")
+    def merge_faces(body: FaceMerge):
+        if not faces.merge(body.target, body.sources):
+            raise HTTPException(400, "合併失敗：請確認勾選的人都還在，且至少選兩個人")
+        pipeline.faces.reload()
+        return {"ok": True}
+
+    @app.delete("/api/faces/{person_id}")
+    def delete_face(person_id: int):
+        if not faces.delete_person(person_id):
+            raise HTTPException(404, "找不到這個人")
+        pipeline.faces.reload()
+        return {"ok": True}
+
+    @app.delete("/api/faces/samples/{sample_id}")
+    def delete_face_sample(sample_id: int):
+        if not faces.delete_sample(sample_id):
+            raise HTTPException(404, "找不到這張照片")
+        pipeline.faces.reload()
+        return {"ok": True}
+
+    @app.get("/api/face-images/{rel:path}")
+    def face_image(rel: str):
+        path = faces.face_path(rel)
+        if path is None:
+            raise HTTPException(404, "找不到照片")
+        return FileResponse(path, media_type="image/jpeg")
+
     # ---------- 設定 ----------
     @app.get("/api/config")
     def get_config():
@@ -180,6 +222,15 @@ def create_app(cfg: Config | None = None, pipeline: Pipeline | None = None, auto
                                  "stream": "/api/stream.mjpg", "docs": "/docs"})
 
     return app
+
+
+class FaceRename(BaseModel):
+    name: str | None = Field(None, max_length=64)
+
+
+class FaceMerge(BaseModel):
+    target: int
+    sources: list[int] = Field(min_length=1)
 
 
 def _validate(patch: dict) -> None:

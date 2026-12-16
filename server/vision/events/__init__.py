@@ -13,7 +13,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from sqlalchemy import Boolean, DateTime, Float, Integer, String, create_engine, func, select
+from sqlalchemy import Boolean, DateTime, Float, Integer, String, create_engine, func, inspect, select, text, update
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 
@@ -38,7 +38,8 @@ class BehaviorEvent(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime, index=True)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # NULL = 進行中
     person_no: Mapped[int] = mapped_column(Integer)                  # 當天流水號
-    person_name: Mapped[str | None] = mapped_column(String(64), nullable=True)  # 預留給人臉代號
+    person_name: Mapped[str | None] = mapped_column(String(64), nullable=True)  # 人名或人臉代號（顯示用）
+    face_person_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)  # 人臉歸人的對象
     behavior: Mapped[str] = mapped_column(String(8), index=True)     # B1~B6
     duration_s: Mapped[float] = mapped_column(Float, default=0.0)
     confidence: Mapped[float] = mapped_column(Float, default=0.0)
@@ -53,6 +54,7 @@ class BehaviorEvent(Base):
             "ended_at": iso_utc(self.ended_at),
             "person_no": self.person_no,
             "person_name": self.person_name,
+            "face_person_id": self.face_person_id,
             "behavior": self.behavior,
             "duration_s": round(self.duration_s, 1),
             "confidence": round(self.confidence, 2),
@@ -69,6 +71,7 @@ class ZoneEventRow(Base):
     at: Mapped[datetime] = mapped_column(DateTime, index=True)
     person_no: Mapped[int] = mapped_column(Integer)
     person_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    face_person_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     direction: Mapped[str] = mapped_column(String(3))  # in / out
     intrusion: Mapped[bool] = mapped_column(Boolean, default=False)
     snapshot: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -79,6 +82,7 @@ class ZoneEventRow(Base):
             "at": iso_utc(self.at),
             "person_no": self.person_no,
             "person_name": self.person_name,
+            "face_person_id": self.face_person_id,
             "direction": self.direction,
             "intrusion": self.intrusion,
             "snapshot": self.snapshot,
@@ -98,8 +102,18 @@ class EventStore:
             connect_args={"check_same_thread": False},  # 允許跨執行緒使用
         )
         Base.metadata.create_all(self.engine)
+        self._migrate()
         self._session = sessionmaker(self.engine, expire_on_commit=False)
         self._lock = threading.Lock()
+
+    def _migrate(self) -> None:
+        """舊資料庫補上後來新增的欄位（create_all 不會改已存在的資料表）。"""
+        added = {"behavior_events": "face_person_id", "zone_events": "face_person_id"}
+        insp = inspect(self.engine)
+        with self.engine.begin() as conn:
+            for table, column in added.items():
+                if column not in {c["name"] for c in insp.get_columns(table)}:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} INTEGER"))
 
     # ---------- 截圖 ----------
     def save_snapshot(self, image: np.ndarray, ts: float, tag: str) -> str:
@@ -120,10 +134,12 @@ class EventStore:
 
     # ---------- 行為事件 ----------
     def open_behavior(self, *, start: float, person_no: int, person_name: str | None, behavior: str,
-                      duration: float, confidence: float, description: str | None, snapshot: str | None) -> int:
+                      duration: float, confidence: float, description: str | None, snapshot: str | None,
+                      face_person_id: int | None = None) -> int:
         with self._lock, self._session() as s:
             row = BehaviorEvent(
                 started_at=_utc_naive(start), person_no=person_no, person_name=person_name,
+                face_person_id=face_person_id,
                 behavior=behavior, duration_s=duration, confidence=confidence,
                 description=description, snapshot=snapshot, alerts_sent=1,
             )
@@ -175,9 +191,11 @@ class EventStore:
 
     # ---------- 進出事件 ----------
     def add_zone_event(self, *, ts: float, person_no: int, person_name: str | None, direction: str,
-                       intrusion: bool = False, snapshot: str | None = None) -> int:
+                       intrusion: bool = False, snapshot: str | None = None,
+                       face_person_id: int | None = None) -> int:
         with self._lock, self._session() as s:
             row = ZoneEventRow(at=_utc_naive(ts), person_no=person_no, person_name=person_name,
+                               face_person_id=face_person_id,
                                direction=direction, intrusion=intrusion, snapshot=snapshot)
             s.add(row)
             s.commit()
@@ -216,6 +234,25 @@ class EventStore:
             ) or 0
         counts = {d: c for d, c in rows}
         return {"in": counts.get("in", 0), "out": counts.get("out", 0), "intrusions": intrusions}
+
+    # ---------- 事件與人臉歸人的連結 ----------
+    def link_face(self, person_no: int, since: datetime, face_person_id: int, display: str) -> None:
+        """當天某個編號認出是誰之後，把這個編號今天的事件補上人名（事件可能比認出臉還早發生）。"""
+        since_utc = since.astimezone(timezone.utc).replace(tzinfo=None)
+        with self._lock, self._session() as s:
+            for model, col in ((BehaviorEvent, BehaviorEvent.started_at), (ZoneEventRow, ZoneEventRow.at)):
+                s.execute(update(model).where(model.person_no == person_no, col >= since_utc,
+                                              model.face_person_id.is_(None))
+                          .values(face_person_id=face_person_id, person_name=display))
+            s.commit()
+
+    def relink_face(self, old_ids: list[int], new_id: int | None, display: str | None) -> None:
+        """合併、改名、刪除人臉代號時，同步更新所有相關事件。"""
+        with self._lock, self._session() as s:
+            for model in (BehaviorEvent, ZoneEventRow):
+                s.execute(update(model).where(model.face_person_id.in_(old_ids))
+                          .values(face_person_id=new_id, person_name=display))
+            s.commit()
 
     def session(self) -> Session:
         return self._session()

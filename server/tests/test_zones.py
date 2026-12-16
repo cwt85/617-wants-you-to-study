@@ -1,9 +1,20 @@
 """入口區進出計數與闖空門。"""
 
+import cv2
+import numpy as np
 from conftest import person, upright
 
 from vision.track import Disappeared
-from vision.zones import EntranceCounter, FileSwipeSource, IntrusionDetector, NoSwipeSource, ZoneEvent, point_in_polygon
+from vision.zones import (
+    EntranceCounter,
+    EntryFrameBuffer,
+    FileSwipeSource,
+    IntrusionDetector,
+    NoSwipeSource,
+    ZoneEvent,
+    point_in_polygon,
+    sharpness_score,
+)
 
 SIZE = (1000, 1000)
 ENTRANCE = [[0.0, 0.0], [0.2, 0.0], [0.2, 0.2], [0.0, 0.2]]  # 左上角 200x200 是入口區
@@ -83,3 +94,28 @@ def test_right_edge_strip_occupancy():
     c.update([at(3, 960, 500)], [], SIZE, 8)
     c.update([], [Disappeared(3, (960, 500), 8)], SIZE, 11)
     assert c.occupancy == -1
+
+
+def test_entry_frame_buffer_picks_two_sharp_spaced_frames():
+    """進場連拍緩衝：忽略糊掉的圖，挑出兩張時間間隔至少 1 秒且最清晰的畫面。"""
+    blurry = np.full((240, 320, 3), 128, dtype=np.uint8)
+    sharp1 = blurry.copy()
+    cv2.rectangle(sharp1, (40, 40), (140, 180), (255, 255, 255), 2)
+    cv2.line(sharp1, (40, 40), (140, 180), (0, 0, 0), 2)
+    sharp2 = sharp1.copy()
+    cv2.line(sharp2, (140, 40), (40, 180), (0, 0, 0), 2)
+
+    assert sharpness_score(sharp1, (30, 30, 150, 190)) > sharpness_score(blurry, (30, 30, 150, 190))
+
+    buf = EntryFrameBuffer(capture_seconds=4.0, sample_gap_seconds=0.3)
+    p = person(upright(), track_id=1, number=1, box=(30, 30, 150, 190))
+    buf.start(row_id=9, person_no=1, ts=100.0, image=blurry, box=p.xyxy)
+    buf.observe(100.5, sharp1, {1: p})
+    buf.observe(101.0, blurry, {1: p})
+    buf.observe(102.0, sharp2, {1: p})
+    buf.observe(102.5, blurry, {1: p})
+
+    pair = buf.pop_best_pair(row_id=9, min_gap_seconds=1.0)
+    assert len(pair) == 2
+    assert np.array_equal(pair[0], sharp1)
+    assert np.array_equal(pair[1], sharp2)

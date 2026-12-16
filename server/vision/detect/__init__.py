@@ -40,6 +40,8 @@ class Detector:
         return self._pose
 
     def _load_objects(self):
+        if not self.cfg.get("objects"):
+            return None
         if self._objects is None:
             from ultralytics import YOLO
 
@@ -48,6 +50,8 @@ class Detector:
         return self._objects
 
     def _load_gamepad(self):
+        if not self.cfg.get("gamepad"):
+            return None
         if self._gamepad is None and not self._gamepad_failed:
             try:
                 from ultralytics import YOLOE
@@ -101,15 +105,16 @@ class Detector:
         return people
 
     def detect_objects(self, frame: Frame) -> list[Box]:
-        """找手機與遊戲搖桿，回傳 label 為 "phone" 或 "gamepad" 的框。"""
+        """找手機與遊戲搖桿；設定為 null 時跳過對應模型，省下大量 CPU。"""
         found: list[Box] = []
         kwargs = self._common_kwargs()
 
         model = self._load_objects()
-        names = model.names
-        phone_ids = [k for k, v in names.items() if v == PHONE_LABEL]
-        result = model.predict(frame.image, classes=phone_ids or None, **kwargs)[0]
-        found += _boxes_from(result, "phone")
+        if model is not None:
+            names = model.names
+            phone_ids = [k for k, v in names.items() if v == PHONE_LABEL]
+            result = model.predict(frame.image, classes=phone_ids or None, **kwargs)[0]
+            found += _boxes_from(result, "phone")
 
         gamepad_model = self._load_gamepad()
         if gamepad_model is not None:
