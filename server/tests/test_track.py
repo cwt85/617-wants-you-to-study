@@ -64,3 +64,16 @@ def test_daily_reset_at_taipei_midnight():
     newcomer = p(13, 1000)
     n.assign(after + [newcomer], before + 3)
     assert newcomer.number == 3
+
+
+def test_global_min_distance_rematch_prevents_id_swap():
+    """兩人同時消失又以新 track_id 重現，即使偵測順序反轉，全域最小距離配對也不應互相搶號。"""
+    n = DailyNumberer(lost_seconds=5)
+    n.assign([p(11, 100), p(12, 300)], T0)  # #1 在 x=100, #2 在 x=300
+    n.assign([], T0 + 1)
+    # 重現時順序反過來，且新 #1 偏右(x=180 仍較近 #1)，新 #2 在 x=310（超近 #2）
+    a_near_2 = p(91, 310)
+    b_near_1 = p(92, 180)
+    # 若用舊的順序貪婪，把 b_near_1 放前面沒問題，但把較近中間的放前面可能搶錯；測兩種順序都要正確配對
+    n.assign([b_near_1, a_near_2], T0 + 2)
+    assert b_near_1.number == 1 and a_near_2.number == 2

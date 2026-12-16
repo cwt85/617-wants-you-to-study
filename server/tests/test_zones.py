@@ -147,3 +147,36 @@ def test_door_api_swipe_source_and_held_open():
     d_open = IntrusionDetector(src_open, window_before=60, window_after=10)
     d_open.add_entry(ZoneEvent("in", 3, 200.0))
     assert d_open.check(215.0) == []
+
+
+def test_same_second_two_swipes_not_swallowed():
+    """兩人在同一秒刷卡（相同 timestamp 出現兩次），兩人都應被正常配對放行。"""
+
+    class FixedSwipes:
+        def swipes(self):
+            return [98.0, 98.0]
+
+        def is_door_unlocked(self):
+            return False
+
+    d = IntrusionDetector(FixedSwipes(), window_before=60, window_after=10)
+    d.add_entry(ZoneEvent("in", 1, 100.0))
+    d.add_entry(ZoneEvent("in", 2, 101.0))
+    assert d.check(115.0) == []
+
+
+def test_tailgater_entering_first_does_not_steal_next_persons_swipe():
+    """A 沒刷卡先走進來（t=100），B 在 t=103 刷卡並於 t=105 進來：應檢舉 A 而放行 B。"""
+
+    class FixedSwipes:
+        def swipes(self):
+            return [103.0]
+
+        def is_door_unlocked(self):
+            return False
+
+    d = IntrusionDetector(FixedSwipes(), window_before=60, window_after=10)
+    d.add_entry(ZoneEvent("in", 1, 100.0))  # A 沒刷卡先入
+    d.add_entry(ZoneEvent("in", 2, 105.0))  # B t=103 刷卡後 t=105 進門
+    intrusions = d.check(120.0)
+    assert [e.number for e in intrusions] == [1]

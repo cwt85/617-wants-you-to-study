@@ -98,8 +98,7 @@ class DoorClient:
                 timeout=self.timeout,
             )
             if not resp.ok:
-                log.warning("查詢門禁唯讀開門介面失敗：HTTP %s", resp.status_code)
-                return False, []
+                raise RuntimeError(f"查詢門禁唯讀開門介面失敗：HTTP {resp.status_code}")
             payload = resp.json()
             door_unlocked = bool(payload.get("door_unlocked", False))
             timestamps = [
@@ -123,7 +122,7 @@ class DoorClient:
                     if ts is not None:
                         timestamps.append(ts)
         else:
-            log.warning("查詢門禁刷卡紀錄失敗：HTTP %s", resp.status_code)
+            raise RuntimeError(f"查詢門禁刷卡紀錄失敗：HTTP {resp.status_code}")
 
         ev_resp = self._request("GET", "/admin/door/events", params={"limit": min(limit, 30)})
         if ev_resp.ok:

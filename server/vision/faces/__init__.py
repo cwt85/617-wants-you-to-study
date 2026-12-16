@@ -179,21 +179,72 @@ class FaceIdentifier:
             return
         interval = self.cfg.get("interval_seconds", 2)
         resample = self.cfg.get("resample_seconds", 10)
-        for p in people:
-            if p.number is None:
-                continue
-            with self._lock:
+
+        # 第一段：先填入本幀已知人臉，並記錄同幀已佔用的 person_id 防止多人互搶同一身分
+        used_pids: set[int] = set()
+        candidates: list[tuple[Person, _Track, int | None]] = []
+        with self._lock:
+            for p in people:
+                if p.number is None:
+                    continue
                 t = self._tracks.setdefault(p.number, _Track())
                 known = t.person_id
-            if known is not None:
-                p.face_id, p.name = known, self._names.get(known)
+                if known is not None:
+                    p.face_id, p.name = known, self._names.get(known)
+                    used_pids.add(known)
+                candidates.append((p, t, known))
+
+        # 第二段：擷取本幀需嘗試辨識的臉；已知者直接補樣本，未知者依最高相似度一對一分配
+        unknown_hits: list[tuple[Person, _Track, FaceHit]] = []
+        for p, t, known in candidates:
             wait = resample if known is not None else interval
             if now - t.last_try < wait:
                 continue
             t.last_try = now
             hit = self._capture(image, p)
-            if hit is not None:
-                self._learn(p, t, hit, now)
+            if hit is None:
+                continue
+            if known is not None:
+                self._learn_known(t, hit, now)
+            else:
+                unknown_hits.append((p, t, hit))
+
+        if not unknown_hits:
+            return
+
+        threshold = self.cfg.get("match_threshold", 0.40)
+        # 對本幀所有未知人臉，依與 gallery 的相似度由高到低做互斥一對一配對；
+        # 同時記錄「不排除已佔用者」是否已達門檻，避免重複框掉進 _learn_new 建立重複幽靈代號
+        pairs: list[tuple[float, int, int]] = []
+        matched_occupied: set[int] = set()
+        with self._lock:
+            gallery_items = list(self._gallery.items())
+        for idx, (_, _, hit) in enumerate(unknown_hits):
+            for pid, feats in gallery_items:
+                sim = float(np.sort(feats @ hit.embedding)[::-1][:3].mean())
+                if sim < threshold:
+                    continue
+                if pid in used_pids:
+                    matched_occupied.add(idx)
+                else:
+                    pairs.append((sim, idx, pid))
+        pairs.sort(key=lambda x: x[0], reverse=True)
+
+        matched_idxs: set[int] = set()
+        for _, idx, pid in pairs:
+            if idx in matched_idxs:
+                continue
+            if pid in used_pids:
+                matched_occupied.add(idx)
+                continue
+            p, t, hit = unknown_hits[idx]
+            self._assign(p, t, pid, now, [hit])
+            matched_idxs.add(idx)
+            used_pids.add(pid)
+
+        for idx, (p, t, hit) in enumerate(unknown_hits):
+            if idx not in matched_idxs and idx not in matched_occupied:
+                self._learn_new(p, t, hit, now, threshold)
 
     def _ensure_models(self) -> FaceModels | None:
         if self._models is None and not self._failed:
@@ -220,40 +271,55 @@ class FaceIdentifier:
             return None
         min_px = self.cfg.get("min_face_px", 28) * scale  # 設定值是原始畫面的像素
         eye, frontal = self.cfg.get("min_eye_ratio", 0.3), self.cfg.get("min_frontal", 0.5)
-        best = max(faces, key=lambda f: face_quality(f, min_px, eye, frontal))
-        quality = face_quality(best, min_px, eye, frontal)
-        if quality < self.cfg.get("min_quality", 0.4):
+        ch, cw = crop.shape[:2]
+        cx0, cy0 = cw / 2.0, ch / 2.0
+        # 多人並肩或重疊時，排除掉落在頭部裁切邊緣的旁人臉，並優先挑接近中心的臉
+        scored: list[tuple[float, float, np.ndarray]] = []
+        for f in faces:
+            q = face_quality(f, min_px, eye, frontal)
+            if q < self.cfg.get("min_quality", 0.4):
+                continue
+            fcx = float(f[0] + f[2] / 2.0)
+            fcy = float(f[1] + f[3] / 2.0)
+            dx = abs(fcx - cx0) / max(cw, 1.0)
+            dy = abs(fcy - cy0) / max(ch, 1.0)
+            if dx > 0.42 or dy > 0.42:
+                continue
+            dist_norm = (dx * dx + dy * dy) ** 0.5
+            scored.append((q * max(0.2, 1.0 - dist_norm), q, f))
+        if not scored:
             return None
+        _, quality, best = max(scored, key=lambda item: item[0])
         emb, aligned = models.embed(crop, best)
         return FaceHit(emb, quality, aligned)
 
-    def _match(self, emb: np.ndarray) -> tuple[int | None, float]:
+    def _match(self, emb: np.ndarray, exclude: set[int] | None = None) -> tuple[int | None, float]:
         """和每個人最像的 3 張樣本取平均，回傳最像的人與相似度。"""
         best_id, best_sim = None, -1.0
         with self._lock:
             items = list(self._gallery.items())
         for pid, feats in items:
+            if exclude and pid in exclude:
+                continue
             sims = np.sort(feats @ emb)[::-1][:3]
             sim = float(sims.mean())
             if sim > best_sim:
                 best_id, best_sim = pid, sim
         return best_id, best_sim
 
-    def _learn(self, p: Person, t: _Track, hit: FaceHit, now: float) -> None:
+    def _learn_known(self, t: _Track, hit: FaceHit, now: float) -> None:
         threshold = self.cfg.get("match_threshold", 0.40)
-        if t.person_id is not None:
-            # 已認出：和這個人夠像才補存樣本，避免追蹤換人時把別人的臉存進來
-            feats = self._gallery.get(t.person_id)
-            if feats is not None and float(np.sort(feats @ hit.embedding)[::-1][:3].mean()) >= threshold:
-                self._add_sample(t.person_id, now, hit)
-            self.store.touch(t.person_id, now)
+        pid = t.person_id
+        if pid is None:
             return
+        with self._lock:
+            feats = self._gallery.get(pid)
+        # 已認出：和這個人夠像才補存樣本並更新 last_seen，避免追蹤換人時汙染特徵庫
+        if feats is not None and float(np.sort(feats @ hit.embedding)[::-1][:3].mean()) >= threshold:
+            self._add_sample(pid, now, hit)
+            self.store.touch(pid, now)
 
-        pid, sim = self._match(hit.embedding)
-        if pid is not None and sim >= threshold:
-            self._assign(p, t, pid, now, [hit])
-            return
-
+    def _learn_new(self, p: Person, t: _Track, hit: FaceHit, now: float, threshold: float) -> None:
         # 沒有認識的人：同一編號湊到兩張彼此相像的臉才建新代號
         t.pending.append((hit.embedding, hit.quality, hit.crop))
         t.pending = t.pending[-5:]

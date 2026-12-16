@@ -24,9 +24,10 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 
 from api.auth import COOKIE, SESSION_TTL, Auth
-from config import SERVER_DIR, Config
+from config import SERVER_DIR, Config, deep_merge
 from vision.events import EventStore
 from vision.pipeline import Pipeline
+from vision.schedule import validate_schedule
 
 log = logging.getLogger(__name__)
 FRONTEND_DIST = SERVER_DIR / "frontend" / "dist"
@@ -123,14 +124,48 @@ def create_app(cfg: Config | None = None, pipeline: Pipeline | None = None, auto
         behavior: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
+        false_positive: bool | None = None,
     ):
-        total, items = store.list_behaviors(limit=limit, offset=offset, behavior=behavior, since=since, until=until)
+        total, items = store.list_behaviors(
+            limit=limit, offset=offset, behavior=behavior, since=since, until=until, false_positive=false_positive
+        )
         return {"total": total, "items": items}
 
+    @app.patch("/api/events/{event_id}/feedback")
+    def behavior_feedback(event_id: int, body: BehaviorFeedbackBody):
+        updated = store.set_behavior_feedback(
+            event_id,
+            false_positive=body.false_positive,
+            feedback_label=body.feedback_label,
+            feedback_note=body.feedback_note,
+        )
+        if updated is None:
+            raise HTTPException(404, "找不到這筆事件")
+        return updated
+
     @app.get("/api/zone-events")
-    def zone_events(limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0), since: datetime | None = None):
-        total, items = store.list_zone_events(limit=limit, offset=offset, since=since)
+    def zone_events(
+        limit: int = Query(50, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+        since: datetime | None = None,
+        intrusion_only: bool = False,
+        false_positive: bool | None = None,
+    ):
+        total, items = store.list_zone_events(
+            limit=limit, offset=offset, since=since, intrusion_only=intrusion_only, false_positive=false_positive
+        )
         return {"total": total, "items": items}
+
+    @app.patch("/api/zone-events/{event_id}/feedback")
+    def zone_feedback(event_id: int, body: ZoneFeedbackBody):
+        updated = store.set_zone_feedback(
+            event_id,
+            false_positive=body.false_positive,
+            feedback_note=body.feedback_note,
+        )
+        if updated is None:
+            raise HTTPException(404, "找不到這筆進出紀錄")
+        return updated
 
     @app.get("/api/snapshots/{rel:path}")
     def get_snapshot(rel: str):
@@ -192,15 +227,18 @@ def create_app(cfg: Config | None = None, pipeline: Pipeline | None = None, auto
         bad = READONLY_SECTIONS & patch.keys()
         if bad:
             raise HTTPException(400, f"這些設定不能從網頁修改：{', '.join(sorted(bad))}")
-        _validate(patch)
         old = cfg.as_dict()
+        merged = deep_merge(old, patch)
+        _validate(patch, merged)
         new = cfg.update(patch)
         pipeline.apply_config(old, new)
         return new
 
     @app.get("/api/health")
     def health():
-        return {"ok": True, "time": time.time(), "pipeline_running": pipeline.running}
+        summary = pipeline.health.public_summary()
+        summary["time"] = time.time()
+        return summary
 
     # ---------- 前端（編譯後的靜態檔） ----------
     if FRONTEND_DIST.exists():
@@ -233,7 +271,18 @@ class FaceMerge(BaseModel):
     sources: list[int] = Field(min_length=1)
 
 
-def _validate(patch: dict) -> None:
+class BehaviorFeedbackBody(BaseModel):
+    false_positive: bool
+    feedback_label: str | None = Field(None, max_length=32)
+    feedback_note: str | None = Field(None, max_length=200)
+
+
+class ZoneFeedbackBody(BaseModel):
+    false_positive: bool
+    feedback_note: str | None = Field(None, max_length=200)
+
+
+def _validate(patch: dict, merged: dict | None = None) -> None:
     """擋掉明顯錯誤的值，避免存進去後分析程式出錯。"""
     for key, value in (patch.get("behaviors") or {}).items():
         if value is not None and (not isinstance(value, (int, float)) or value < 0):
@@ -254,6 +303,27 @@ def _validate(patch: dict) -> None:
         val = alerts.get(key)
         if val is not None and (not isinstance(val, (int, float)) or val < 0):
             raise HTTPException(400, f"alerts.{key} 必須是非負數字或 null")
+    if "schedule" in patch:
+        err = validate_schedule((merged or patch).get("schedule"))
+        if err:
+            raise HTTPException(400, err)
+    retention = patch.get("retention") or {}
+    for key in ("snapshot_days", "event_days"):
+        val = retention.get(key)
+        if val is not None and (not isinstance(val, int) or isinstance(val, bool) or val < 0):
+            raise HTTPException(400, f"retention.{key} 必須是非負整數或 null")
+    health_cfg = patch.get("health") or {}
+    if "enabled" in health_cfg and not isinstance(health_cfg["enabled"], bool):
+        raise HTTPException(400, "health.enabled 必須是布林值")
+    for key in ("check_interval_seconds", "startup_grace_seconds", "stream_stall_seconds", "remind_minutes"):
+        if key in health_cfg:
+            val = health_cfg[key]
+            if not isinstance(val, (int, float)) or isinstance(val, bool) or val <= 0:
+                raise HTTPException(400, f"health.{key} 必須是正數")
+    if "min_disk_free_gb" in health_cfg:
+        val = health_cfg["min_disk_free_gb"]
+        if val is not None and (not isinstance(val, (int, float)) or isinstance(val, bool) or val < 0):
+            raise HTTPException(400, "health.min_disk_free_gb 必須是非負數字或 null")
 
 
 def _lazy_app():

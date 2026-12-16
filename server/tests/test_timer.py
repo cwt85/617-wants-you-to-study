@@ -99,40 +99,74 @@ def test_stage2_escalation_continuous():
 
 
 def test_cooldown_prevents_spam_and_continues_to_stage2():
-    """12 秒觸發後中斷 15 秒再摸魚：在冷卻期內不重發「已12秒」，改延續累計到 60 秒發第二階段。"""
+    """12 秒觸發後安分 16 秒再摸魚：不把中間安分時間算進去，真實累計滿 60 秒才發第二階段（累計）。"""
     timer = BehaviorTimer(grace_seconds=5, repeat_seconds=300, cooldown_seconds=60, stage2_seconds=60)
     th = {"B0": 12.0}
     fired = []
-    # 0..14s 摸魚（12s 觸發第一階段）；15..30s 中斷（超過 grace=5s，但在 cooldown=60s 內）；31..65s 又繼續摸魚
-    for t in range(0, 66):
+    # 0..14s 摸魚（14s，12s 觸發第一階段）；15..30s 安分 16s；31..80s 再摸魚（31..77s 為 46s，真實累計 14+46=60s）
+    for t in range(0, 81):
         active = t <= 14 or t >= 31
         for ev in timer.step(float(t), {1: {"B0": (active, 0.85)}}, th):
-            fired.append((t, ev.action, int(ev.duration)))
+            fired.append((t, ev.action, int(ev.duration), int(ev.total_duration or 0), ev.cumulative))
     assert fired == [
-        (12, Action.TRIGGER, 12),
-        (20, Action.END, 14),
-        (60, Action.REPEAT, 60),
+        (12, Action.TRIGGER, 12, 12, False),
+        (20, Action.END, 14, 14, False),
+        (77, Action.REPEAT, 46, 60, True),
+    ]
+
+
+def test_cooldown_does_not_inflate_study_time():
+    """摸魚 12s 後安分 55s（< cooldown 60s）再看手機 3s：真實累計僅 15s，不應誤觸 60s 第二階段。"""
+    timer = BehaviorTimer(grace_seconds=5, repeat_seconds=300, cooldown_seconds=60, stage2_seconds=60)
+    th = {"B0": 12.0}
+    fired = []
+    for t in range(0, 75):
+        active = t <= 12 or (68 <= t <= 71)
+        for ev in timer.step(float(t), {1: {"B0": (active, 0.85)}}, th):
+            fired.append((t, ev.action, int(ev.duration), int(ev.total_duration or 0)))
+    assert fired == [
+        (12, Action.TRIGGER, 12, 12),
+        (18, Action.END, 12, 12),
     ]
 
 
 def test_cooldown_tracks_same_face_across_number_change():
-    """同一個人跟丟換編號（#1 -> #2），只要人臉識別鍵相同（face:7），冷卻內仍不重複洗版。"""
+    """同一個人跟丟換編號（#1 -> #2），只要人臉識別鍵相同（face:7），冷卻內仍不重複洗版且真實累計滿 60 秒才升級。"""
     timer = BehaviorTimer(grace_seconds=5, repeat_seconds=300, cooldown_seconds=60, stage2_seconds=60)
     th = {"B0": 12.0}
     fired = []
-    for t in range(0, 15):
+    for t in range(0, 15):  # 0..14s，真實摸魚 14s
         for ev in timer.step(float(t), {1: {"B0": (True, 0.85)}}, th, identities={1: "face:7"}):
-            fired.append((t, ev.episode.number, ev.action, int(ev.duration)))
+            fired.append((t, ev.episode.number, ev.action, int(ev.duration), int(ev.total_duration or 0), ev.cumulative))
     # 消失 10 秒後以新編號 #2 重新出現（同一個人 face:7）
     for t in range(15, 25):
         timer.step(float(t), {}, th)
-    for t in range(25, 65):
+    # 25..75s 再摸魚：25..71s 經過 46s，真實累計 14+46=60s
+    for t in range(25, 75):
         for ev in timer.step(float(t), {2: {"B0": (True, 0.85)}}, th, identities={2: "face:7"}):
-            fired.append((t, ev.episode.number, ev.action, int(ev.duration)))
+            fired.append((t, ev.episode.number, ev.action, int(ev.duration), int(ev.total_duration or 0), ev.cumulative))
     assert fired == [
-        (12, 1, Action.TRIGGER, 12),
-        (60, 2, Action.REPEAT, 60),
+        (12, 1, Action.TRIGGER, 12, 12, False),
+        (71, 2, Action.REPEAT, 46, 60, True),
     ]
+
+
+def test_cooldown_adopted_when_face_recognized_mid_episode():
+    """新編號 #2 剛開始摸魚時還沒認出臉，第 5 秒認出是正在冷卻的 face:7 → 立刻接軌冷卻，不於第 12 秒重發第一階段。"""
+    timer = BehaviorTimer(grace_seconds=5, repeat_seconds=300, cooldown_seconds=60, stage2_seconds=60)
+    th = {"B0": 12.0}
+    fired = []
+    for t in range(0, 14):
+        for ev in timer.step(float(t), {1: {"B0": (True, 0.85)}}, th, identities={1: "face:7"}):
+            fired.append((t, ev.episode.number, ev.action))
+    for t in range(14, 25):
+        timer.step(float(t), {}, th)
+    # #2 在 t=25..29 還沒認出臉，t=30 認出是 face:7
+    for t in range(25, 45):
+        ident = {2: "face:7"} if t >= 30 else {2: "no:2"}
+        for ev in timer.step(float(t), {2: {"B0": (True, 0.85)}}, th, identities=ident):
+            fired.append((t, ev.episode.number, ev.action))
+    assert fired == [(12, 1, Action.TRIGGER)]
 
 
 def test_cooldown_resets_after_behaving():

@@ -12,8 +12,10 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from abc import ABC, abstractmethod
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,6 +50,7 @@ class ZoneEvent:
     number: int
     timestamp: float
     intrusion: bool = False   # 只有 "in" 會被判定
+    person_name: str | None = None
 
 
 @dataclass
@@ -221,6 +224,15 @@ class SwipeSource(ABC):
         """門禁目前是否處於常開免刷卡狀態（True 時不判闖空門）。"""
         return False
 
+    def is_unavailable(self) -> bool:
+        """刷卡來源目前是否故障不可用（True 時暫緩判闖空門，避免把所有正常刷卡人誤報成闖空門）。"""
+        return False
+
+    @property
+    def coverage_seconds(self) -> float | None:
+        """刷卡來源最多回溯幾秒內的紀錄（None 表示不限）。"""
+        return None
+
 
 class NoSwipeSource(SwipeSource):
     def swipes(self) -> list[float]:
@@ -270,30 +282,78 @@ class DoorApiSwipeSource(SwipeSource):
         self._cache: list[float] = []
         self._door_unlocked = False
         self._warned = False
+        self._state_lock = threading.Lock()
+        self._fetch_lock = threading.Lock()
+        self.consecutive_failures = 0
+        self.last_ok_at: float | None = None
+        self.last_error: str | None = None
+        self.last_error_code: str | None = None
 
-    def _refresh(self) -> None:
+    @property
+    def coverage_seconds(self) -> float | None:
+        return float(self.window_seconds)
+
+    def _refresh(self, force: bool = False) -> None:
         now = time.monotonic()
-        if now - self._last_fetch < self.cache_seconds:
-            return
-        self._last_fetch = now
-        if not self.client.configured:
-            if not self._warned:
-                log.warning("門禁刷卡 API 尚未設定完整（請檢查 door_api.base_url 與 .env 的 DOOR_READONLY_TOKEN）")
-                self._warned = True
+        with self._state_lock:
+            if not force and now - self._last_fetch < self.cache_seconds:
+                return
+        # 網路請求與狀態讀寫分鎖：序列化 DoorClient 同時不阻塞主迴圈讀快取狀態
+        acquired = self._fetch_lock.acquire(blocking=force)
+        if not acquired:
             return
         try:
-            self._door_unlocked, self._cache = self.client.recent_unlock_status(seconds=self.window_seconds)
-            self._warned = False
-        except Exception as exc:
-            log.warning("讀取門禁刷卡 API 失敗：%s", exc)
+            now = time.monotonic()
+            with self._state_lock:
+                if not force and now - self._last_fetch < self.cache_seconds:
+                    return
+                self._last_fetch = now
+                if not self.client.configured:
+                    self.last_error = "門禁刷卡 API 尚未設定完整"
+                    self.last_error_code = "not_configured"
+                    if not self._warned:
+                        log.warning("門禁刷卡 API 尚未設定完整（請檢查 door_api.base_url 與 .env 的 DOOR_READONLY_TOKEN）")
+                        self._warned = True
+                    return
+            try:
+                unlocked, swipes = self.client.recent_unlock_status(seconds=self.window_seconds)
+                with self._state_lock:
+                    self._door_unlocked = unlocked
+                    self._cache = swipes
+                    self._warned = False
+                    self.consecutive_failures = 0
+                    self.last_ok_at = time.monotonic()
+                    self.last_error = None
+                    self.last_error_code = None
+            except Exception as exc:
+                with self._state_lock:
+                    self.consecutive_failures += 1
+                    self.last_error = str(exc)
+                    self.last_error_code = type(exc).__name__
+                    fails = self.consecutive_failures
+                log.warning("讀取門禁刷卡 API 失敗（連續 %d 次）：%s", fails, exc)
+        finally:
+            self._fetch_lock.release()
+
+    def probe(self) -> None:
+        """供健康監控低頻主動探活。"""
+        if self.client.configured:
+            self._refresh(force=True)
+
+    def is_unavailable(self) -> bool:
+        with self._state_lock:
+            # 只要最近一次刷新失敗就暫緩判定（事件會留著重試），避免拿舊快取誤判刷卡者為闖空門
+            return self.client.configured and self.consecutive_failures >= 1
 
     def swipes(self) -> list[float]:
         self._refresh()
-        return self._cache
+        with self._state_lock:
+            return list(self._cache)
 
     def is_door_unlocked(self) -> bool:
         self._refresh()
-        return self._door_unlocked
+        with self._state_lock:
+            return self._door_unlocked
 
 
 def create_swipe_source(
@@ -311,10 +371,11 @@ def create_swipe_source(
     if kind == "door_api":
         base_url = (door_cfg or {}).get("base_url") or cfg.get("base_url") or ""
         client = DoorClient(base_url, door_username, door_password, readonly_token=door_readonly_token)
+        # 預設 300 秒（上限 600 秒）涵蓋 window_before + window_after + 故障重試視窗
         return DoorApiSwipeSource(
             client,
             cache_seconds=float(cfg.get("cache_seconds", 3.0)),
-            window_seconds=int(cfg.get("window_seconds", 120)),
+            window_seconds=min(600, max(120, int(cfg.get("window_seconds", 300)))),
         )
     return NoSwipeSource()
 
@@ -326,8 +387,14 @@ class IntrusionDetector:
     source: SwipeSource
     window_before: float = 60.0
     window_after: float = 15.0
+    max_retry_seconds: float = 180.0
     _pending: list[ZoneEvent] = field(default_factory=list)
-    _used: set[float] = field(default_factory=set)
+    _used_counts: Counter[float] = field(default_factory=Counter)
+
+    @property
+    def pending_entries(self) -> tuple[ZoneEvent, ...]:
+        """回傳目前等待刷卡判定的進場事件（唯讀）。"""
+        return tuple(self._pending)
 
     def add_entry(self, event: ZoneEvent) -> None:
         self._pending.append(event)
@@ -337,20 +404,75 @@ class IntrusionDetector:
         ready = [e for e in self._pending if now - e.timestamp >= self.window_after]
         if not ready:
             return []
-        self._pending = [e for e in self._pending if e not in ready]
         swipes = self.source.swipes()
-        if self.source.is_door_unlocked():
+        if getattr(self.source, "is_unavailable", lambda: False)():
+            # 刷卡來源暫時不可用時保留待判定事件重試，只丟棄超過最長保留期的過舊紀錄
+            kept: list[ZoneEvent] = []
+            dropped = 0
+            for e in self._pending:
+                if now - e.timestamp > self.window_after + self.max_retry_seconds:
+                    dropped += 1
+                else:
+                    kept.append(e)
+            self._pending = kept
+            if dropped:
+                log.warning("刷卡來源持續異常，%d 筆進場紀錄已逾重試上限無法判定", dropped)
             return []
-        intrusions = []
-        for e in ready:
-            match = next(
-                (s for s in swipes
-                 if s not in self._used and e.timestamp - self.window_before <= s <= e.timestamp + self.window_after),
-                None,
-            )
-            if match is None:
+        self._pending = [e for e in self._pending if e not in ready]
+        if getattr(self.source, "is_door_unlocked", lambda: False)():
+            return []
+
+        # 若來源有查詢窗口上限（如門禁唯讀 API 查近 N 秒），且某筆重試事件的刷卡前窗已早於該窗口，
+        # 則無法安全確認是否刷過卡，直接略過寫 log，避免門禁恢復後把舊進場誤報成闖空門
+        coverage = getattr(self.source, "coverage_seconds", None)
+        if coverage is not None:
+            verifiable: list[ZoneEvent] = []
+            skipped = 0
+            for e in ready:
+                if (now - (e.timestamp - self.window_before)) > coverage:
+                    skipped += 1
+                else:
+                    verifiable.append(e)
+            if skipped:
+                log.warning("門禁恢復後有 %d 筆待重試進場已超出 API 回溯窗口（%.0fs），略過判定以免誤報", skipped, coverage)
+            ready = verifiable
+            if not ready:
+                return []
+
+        # 清理過舊的已消耗紀錄（含 max_retry_seconds），避免重試期間提前忘記已用刷卡
+        expire_before = now - self.window_before - self.window_after - self.max_retry_seconds - 60.0
+        for ts in [t for t in self._used_counts if t < expire_before]:
+            del self._used_counts[ts]
+
+        # 用可用計數支援「多人同秒刷卡」（不再被 set 吞掉第二張卡）
+        avail: Counter[float] = Counter(swipes)
+        for ts, used in self._used_counts.items():
+            if ts in avail:
+                avail[ts] = max(0, avail[ts] - used)
+
+        ready.sort(key=lambda e: e.timestamp)
+        matched: set[int] = set()
+
+        # 第一輪：優先配對「進場前刷卡」（最接近進場時間），避免未刷卡先入者搶走後方合法刷卡者的紀錄
+        for idx, e in enumerate(ready):
+            pre = [s for s, cnt in avail.items() if cnt > 0 and e.timestamp - self.window_before <= s <= e.timestamp]
+            if pre:
+                best = max(pre)
+                avail[best] -= 1
+                self._used_counts[best] += 1
+                matched.add(idx)
+
+        # 第二輪：尚未配對者再檢查「進場後補刷」窗口（最接近進場時間）
+        intrusions: list[ZoneEvent] = []
+        for idx, e in enumerate(ready):
+            if idx in matched:
+                continue
+            post = [s for s, cnt in avail.items() if cnt > 0 and e.timestamp < s <= e.timestamp + self.window_after]
+            if post:
+                best = min(post)
+                avail[best] -= 1
+                self._used_counts[best] += 1
+            else:
                 e.intrusion = True
                 intrusions.append(e)
-            else:
-                self._used.add(match)
         return intrusions

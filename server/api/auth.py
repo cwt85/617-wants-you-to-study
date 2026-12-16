@@ -20,7 +20,7 @@ SESSION_TTL = 30 * 24 * 3600
 FAIL_WINDOW = 600
 FAIL_LIMIT = 10
 
-PUBLIC_API = {"/api/login", "/api/logout", "/api/session"}
+PUBLIC_API = {"/api/login", "/api/logout", "/api/session", "/api/health"}
 PROTECTED_PREFIXES = ("/api/", "/docs", "/redoc", "/openapi.json")
 
 

@@ -37,13 +37,13 @@ ACTIVITIES = {
     "lying": "往後仰躺、斜躺、頭靠在椅背上休息、癱在椅子上或躺臥",
     "gamepad": "拿著遊戲搖桿玩遊戲",
     "computer_game": "用電腦打遊戲",
-    "idle_at_computer": "坐直在位置上，沒有滑手機、趴睡或仰躺",
+    "idle_at_computer": "坐著發呆、放空、沒在讀書或用電腦（若往後仰躺請填 lying，低頭看手機填 phone，趴桌填 sleeping）",
     "talking": "明顯轉頭與旁人聊天交談",
     "other": "畫面太暗、被遮擋或看不清楚在做什麼",
 }
 
-# 白名單：這些類別視為正常，不觸發「沒在讀書（B0）」警報（坐直且沒滑手機／沒躺臥／沒趴睡即放過）
-WHITELIST_ACTIVITIES = frozenset({"working", "studying", "walking", "idle_at_computer", "other"})
+# 白名單：這些類別視為正常，不觸發「沒在讀書（B0）」警報
+WHITELIST_ACTIVITIES = frozenset({"working", "studying", "walking", "other"})
 
 # 動作中文短稱（給畫面與警報簡短動作詞用，不含標點）
 ACTIVITY_LABELS = {
@@ -55,7 +55,7 @@ ACTIVITY_LABELS = {
     "lying": "躺著",
     "gamepad": "拿搖桿",
     "computer_game": "打遊戲",
-    "idle_at_computer": "正常坐著",
+    "idle_at_computer": "發呆",
     "talking": "聊天",
     "other": "看不清",
 }
@@ -66,10 +66,10 @@ PROMPT = (
     "請判斷每個編號的人是否在做明確的摸魚行為，只能選以下類別之一：\n"
     + "\n".join(f"- {k}：{v}" for k, v in ACTIVITIES.items())
     + "\n\n規則：\n"
-    "1. 正常行為：坐直面向桌面或前方，且沒在滑手機、趴睡、仰躺、打遊戲或轉頭聊天，即使看不到電腦與書本也一律填 working；剛進門、走動或整理物品填 walking。\n"
+    "1. 正常行為：坐直面向桌面或前方（用電腦、看書、寫字），且沒在滑手機、趴睡、仰躺、打遊戲、發呆放空或轉頭聊天，即使電腦與書本在畫面邊緣外也填 working；剛進門、走動或整理物品填 walking。\n"
     "2. 無法辨識：畫面昏暗、只有雜物或看不清楚動作，一律填 other，不要猜測。\n"
-    "3. 明確摸魚：往後仰躺／斜躺／頭靠椅背填 lying；低頭看手機或拿手機填 phone；趴桌睡覺填 sleeping；拿搖桿填 gamepad；用電腦打遊戲填 computer_game；轉頭聊天填 talking。\n"
-    "4. detail 限 2～6 字簡短動作詞並貼合實際姿勢（如：躺著、斜躺、滑手機、趴睡、打遊戲、聊天、看電腦、走動），不要寫完整句子，不可有任何逗號或句號。\n"
+    "3. 明確摸魚：往後仰躺／斜躺／頭靠椅背填 lying；低頭看手機或拿手機填 phone；趴桌睡覺填 sleeping；拿搖桿填 gamepad；用電腦打遊戲填 computer_game；明顯坐著發呆放空填 idle_at_computer；轉頭聊天填 talking。\n"
+    "4. detail 限 2～6 字簡短動作詞並貼合實際姿勢（如：躺著、斜躺、滑手機、趴睡、打遊戲、發呆、聊天、看電腦、走動），不要寫完整句子，不可有任何逗號或句號。\n"
     "5. 只回傳 JSON，不要其他文字，格式："
     '{"#編號": {"activity": "類別", "detail": "簡短動作詞"}}'
 )
@@ -83,41 +83,68 @@ class VlmResult:
     image: np.ndarray | None = None  # 送給模型當下的畫面（作為證據截圖）
 
 
-def annotate(image: np.ndarray, people: list[Person]) -> np.ndarray:
-    """在畫面上畫出每個人的框與 #編號（送給模型用，讓它知道誰是誰）。"""
-    out = image.copy()
+def annotate(image: np.ndarray, people: list[Person], max_size: int = 960) -> np.ndarray:
+    """縮放後再畫出每個人的框與 #編號（送給模型用，省 token 且字體不糊；同時避免頂端與多人標籤重疊）。"""
+    h, w = image.shape[:2]
+    scale = min(1.0, max_size / max(h, w)) if max_size and max_size > 0 and max(h, w) > 0 else 1.0
+    if scale < 1.0:
+        out = cv2.resize(image, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+    else:
+        out = image.copy()
+    oh, ow = out.shape[:2]
+    placed: list[tuple[int, int, int, int]] = []
     for p in people:
-        x1, y1, x2, y2 = (int(v) for v in p.xyxy)
+        x1, y1, x2, y2 = (int(round(v * scale)) for v in p.xyxy)
+        x1, y1 = max(0, min(ow - 1, x1)), max(0, min(oh - 1, y1))
+        x2, y2 = max(0, min(ow - 1, x2)), max(0, min(oh - 1, y2))
         cv2.rectangle(out, (x1, y1), (x2, y2), (0, 255, 255), 2)
         label = f"#{p.number}"
-        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.9, 2)
-        cv2.rectangle(out, (x1, max(0, y1 - th - 8)), (x1 + tw + 6, y1), (0, 255, 255), -1)
-        cv2.putText(out, label, (x1 + 3, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2)
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.85, 2)
+        box_w, box_h = tw + 6, th + 8
+        lx1 = max(0, min(ow - box_w, x1))
+        ly1 = y1 - box_h if y1 >= box_h else min(oh - box_h, y1 + 2)
+        # 若與前一個人的 #編號標籤重疊，往下挪進框內
+        for _ in range(3):
+            lx2, ly2 = lx1 + box_w, ly1 + box_h
+            if not any(not (lx2 <= px1 or lx1 >= px2 or ly2 <= py1 or ly1 >= py2) for px1, py1, px2, py2 in placed):
+                break
+            ly1 = min(oh - box_h, ly1 + box_h + 2)
+        lx2, ly2 = lx1 + box_w, ly1 + box_h
+        placed.append((lx1, ly1, lx2, ly2))
+        cv2.rectangle(out, (lx1, ly1), (lx2, ly2), (0, 255, 255), -1)
+        cv2.putText(out, label, (lx1 + 3, ly2 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (0, 0, 0), 2, cv2.LINE_AA)
     return out
 
 
+_KEY_NUM_RE = re.compile(r"^#?\s*(\d+)$")
+
+
 def parse_response(text: str) -> dict[int, tuple[str, str]]:
-    """把模型的回覆解析成 {編號: (activity, detail)}，容忍 ```json 包裝與多餘文字。"""
-    match = re.search(r"\{.*\}", text, re.S)  # 抓最外層的 {...}
-    if not match:
-        return {}
-    try:
-        data = json.loads(match.group(0))
-    except json.JSONDecodeError:
+    """把模型的回覆解析成 {編號: (activity, detail)}，容忍 ```json 包裝與多餘文字，且不把 "#1, #2" 誤拼成 #12。"""
+    cleaned = re.sub(r"```(?:json)?", "", text or "", flags=re.I).strip()
+    decoder = json.JSONDecoder()
+    data = None
+    for m in re.finditer(r"\{", cleaned):
+        try:
+            obj, _ = decoder.raw_decode(cleaned, m.start())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            data = obj
+            break
+    if not isinstance(data, dict):
         return {}
     out: dict[int, tuple[str, str]] = {}
-    if not isinstance(data, dict):
-        return out
     for key, value in data.items():
-        num = re.sub(r"\D", "", str(key))  # "#3" → "3"
-        if not num or not isinstance(value, dict):
+        km = _KEY_NUM_RE.match(str(key).strip())
+        if not km or not isinstance(value, dict):
             continue
         activity = str(value.get("activity", "other")).strip().lower()
         if activity == "studying":
             activity = "working"
         if activity not in ACTIVITIES:
             activity = "other"
-        out[int(num)] = (activity, str(value.get("detail", "")).strip())
+        out[int(km.group(1))] = (activity, str(value.get("detail", "")).strip())
     return out
 
 
@@ -127,8 +154,13 @@ class VlmDescriber:
         self.api_key = api_key
         self._busy = threading.Lock()
         self._results: dict[int, VlmResult] = {}
+        self._invalidated_at: dict[int, float] = {}
         self._results_lock = threading.Lock()
         self._last_submit = float("-inf")
+        self.consecutive_failures = 0
+        self.consecutive_empty = 0
+        self.last_error: str | None = None
+        self.last_error_code: str | None = None
 
     def update_config(self, cfg: dict) -> None:
         self.cfg = cfg
@@ -149,25 +181,45 @@ class VlmDescriber:
         if not self._busy.acquire(blocking=False):
             return False  # 上一次還沒回來 → 跳過這一輪
         self._last_submit = now
-        annotated = annotate(image, people)
+        max_size = int(self.cfg.get("max_image_size", 960) or 0)
+        annotated = annotate(image, people, max_size=max_size)
         evidence = image.copy()
-        threading.Thread(target=self._run, args=(annotated, evidence, now), daemon=True, name="vlm").start()
+        submitted = {p.number for p in people if p.number is not None}
+        threading.Thread(
+            target=self._run, args=(annotated, evidence, now, submitted), daemon=True, name="vlm"
+        ).start()
         return True
 
-    def _run(self, annotated: np.ndarray, evidence: np.ndarray, ts: float) -> None:
+    def _run(self, annotated: np.ndarray, evidence: np.ndarray, ts: float, submitted: set[int] | None = None) -> None:
         try:
             parsed = self._request(annotated)
+            self.consecutive_failures = 0
+            self.last_error = None
+            self.last_error_code = None
+            if parsed:
+                self.consecutive_empty = 0
+            elif submitted:
+                self.consecutive_empty += 1
+                log.warning("多模態回覆無法解析（連續 %d 次）", self.consecutive_empty)
             with self._results_lock:
                 for num, (activity, detail) in parsed.items():
+                    if submitted is not None and num not in submitted:
+                        continue  # 忽略模型幻覺出的不存在編號
+                    if ts < self._invalidated_at.get(num, float("-inf")):
+                        continue  # 送出時間早於姿勢撤銷時間 → 忽略過時回覆；同幀急件重判（ts == invalidated_at）應生效
                     self._results[num] = VlmResult(activity, detail, ts, image=evidence)
             log.info("多模態結果：%s", parsed)
         except Exception as exc:  # 網路錯誤、模型掛掉都不能讓分析停下來
-            log.warning("多模態請求失敗：%s", exc)
+            self.consecutive_failures += 1
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            self.last_error_code = type(exc).__name__
+            log.warning("多模態請求失敗（連續 %d 次）：%s", self.consecutive_failures, exc)
         finally:
             self._busy.release()
 
     def _request(self, image: np.ndarray) -> dict[int, tuple[str, str]]:
-        ok, jpg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        quality = int(self.cfg.get("jpeg_quality", 80))
+        ok, jpg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, max(30, min(95, quality))])
         if not ok:
             return {}
         b64 = base64.b64encode(jpg.tobytes()).decode()
@@ -202,12 +254,17 @@ class VlmDescriber:
             return None
         return r
 
-    def invalidate(self, number: int) -> None:
-        """某人姿勢大幅改變或走動時，立刻清掉舊的 VLM 判斷，避免繼續累加讀條。"""
+    def invalidate(self, number: int, now: float | None = None) -> None:
+        """某人姿勢大幅改變或走動時，立刻清掉舊的 VLM 判斷，並擋掉送出中的過時回覆。"""
         with self._results_lock:
             self._results.pop(number, None)
+            cutoff = now if now is not None else self._last_submit
+            prev = self._invalidated_at.get(number, float("-inf"))
+            if cutoff > prev:
+                self._invalidated_at[number] = cutoff
 
     def reset(self) -> None:
         """每日編號歸零時清空，避免把昨天 #3 的描述套到今天的 #3。"""
         with self._results_lock:
             self._results.clear()
+            self._invalidated_at.clear()

@@ -2,19 +2,22 @@
 
 - 資料庫存 UTC（SQLite 沒有時區型別，所以存「不帶時區的 UTC」），輸出給 API 時再標上時區。
 - 截圖存原圖（不打碼），檔案放 data/snapshots/，資料庫只存相對路徑。
-- 資料永久保留，不自動刪除。
+- 預設永久保留；若設定 retention.snapshot_days / event_days，由背景任務每日自動清理過期資料。
 """
 
 from __future__ import annotations
 
+import logging
 import threading
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import cv2
 import numpy as np
 from sqlalchemy import Boolean, DateTime, Float, Integer, String, create_engine, func, inspect, select, text, update
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+log = logging.getLogger(__name__)
 
 
 class Base(DeclarativeBase):
@@ -46,6 +49,9 @@ class BehaviorEvent(Base):
     description: Mapped[str | None] = mapped_column(String(500), nullable=True)  # 多模態描述
     snapshot: Mapped[str | None] = mapped_column(String(255), nullable=True)     # 相對於 snapshots/ 的路徑
     alerts_sent: Mapped[int] = mapped_column(Integer, default=0)
+    false_positive: Mapped[bool] = mapped_column(Boolean, default=False)
+    feedback_label: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    feedback_note: Mapped[str | None] = mapped_column(String(200), nullable=True)
 
     def to_dict(self) -> dict:
         return {
@@ -61,6 +67,9 @@ class BehaviorEvent(Base):
             "description": self.description,
             "snapshot": self.snapshot,
             "alerts_sent": self.alerts_sent,
+            "false_positive": bool(self.false_positive),
+            "feedback_label": self.feedback_label,
+            "feedback_note": self.feedback_note,
         }
 
 
@@ -75,6 +84,8 @@ class ZoneEventRow(Base):
     direction: Mapped[str] = mapped_column(String(3))  # in / out
     intrusion: Mapped[bool] = mapped_column(Boolean, default=False)
     snapshot: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    false_positive: Mapped[bool] = mapped_column(Boolean, default=False)
+    feedback_note: Mapped[str | None] = mapped_column(String(200), nullable=True)
 
     def to_dict(self) -> dict:
         return {
@@ -86,6 +97,8 @@ class ZoneEventRow(Base):
             "direction": self.direction,
             "intrusion": self.intrusion,
             "snapshot": self.snapshot,
+            "false_positive": bool(self.false_positive),
+            "feedback_note": self.feedback_note,
         }
 
 
@@ -108,12 +121,26 @@ class EventStore:
 
     def _migrate(self) -> None:
         """舊資料庫補上後來新增的欄位（create_all 不會改已存在的資料表）。"""
-        added = {"behavior_events": "face_person_id", "zone_events": "face_person_id"}
+        migrations = {
+            "behavior_events": [
+                ("face_person_id", "INTEGER"),
+                ("false_positive", "INTEGER NOT NULL DEFAULT 0"),
+                ("feedback_label", "VARCHAR(32)"),
+                ("feedback_note", "VARCHAR(200)"),
+            ],
+            "zone_events": [
+                ("face_person_id", "INTEGER"),
+                ("false_positive", "INTEGER NOT NULL DEFAULT 0"),
+                ("feedback_note", "VARCHAR(200)"),
+            ],
+        }
         insp = inspect(self.engine)
         with self.engine.begin() as conn:
-            for table, column in added.items():
-                if column not in {c["name"] for c in insp.get_columns(table)}:
-                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} INTEGER"))
+            for table, cols in migrations.items():
+                existing = {c["name"] for c in insp.get_columns(table)}
+                for column, col_sql in cols:
+                    if column not in existing:
+                        conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {col_sql}"))
 
     # ---------- 截圖 ----------
     def save_snapshot(self, image: np.ndarray, ts: float, tag: str) -> str:
@@ -131,6 +158,128 @@ class EventStore:
         if self.snapshot_dir.resolve() not in path.parents or not path.is_file():
             return None
         return path
+
+    @staticmethod
+    def _rmdir_if_empty(folder: Path, root: Path) -> None:
+        if folder == root or root not in folder.parents or not folder.is_dir():
+            return
+        try:
+            next(folder.iterdir())
+        except StopIteration:
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
+        except OSError:
+            pass
+
+    def _unlink_snapshot(self, rel: str | None) -> int:
+        """刪除截圖檔案與闖空門雙圖的第二張（*_2.jpg），嚴格限定在 snapshot_dir 內。"""
+        if not rel:
+            return 0
+        removed = 0
+        root = self.snapshot_dir.resolve()
+        p_rel = Path(rel)
+        # 主圖固定不以 _2 代表副圖（例如 intrusion_2.jpg 是 #2 的主圖，其副圖是 intrusion_2_2.jpg）
+        candidates = [rel, (p_rel.parent / f"{p_rel.stem}_2{p_rel.suffix}").as_posix()]
+        for item in candidates:
+            target = (self.snapshot_dir / item).resolve()
+            if root in target.parents and target.is_file():
+                try:
+                    target.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+        self._rmdir_if_empty((self.snapshot_dir / p_rel.parent).resolve(), root)
+        return removed
+
+    def cleanup(
+        self,
+        snapshot_days: int | None = None,
+        event_days: int | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, int]:
+        """依真實 UTC 時間清理過期截圖（含 _2.jpg 與日期目錄孤兒檔）與過期事件；不碰進行中事件與 data/faces/。"""
+        ref = (now.astimezone(timezone.utc).replace(tzinfo=None) if now and now.tzinfo else now) or datetime.now(
+            timezone.utc
+        ).replace(tzinfo=None)
+        deleted_events = 0
+        deleted_snapshots = 0
+        snaps_to_unlink: list[str] = []
+
+        # 資料庫更新在鎖內快速完成，實體檔刪除移到鎖外避免阻塞分析執行緒寫入
+        with self._lock, self._session() as s:
+            if event_days and event_days > 0:
+                ev_cutoff = ref - timedelta(days=int(event_days))
+                old_behaviors = s.scalars(
+                    select(BehaviorEvent).where(
+                        BehaviorEvent.ended_at.is_not(None),
+                        BehaviorEvent.started_at < ev_cutoff,
+                    )
+                ).all()
+                for row in old_behaviors:
+                    if row.snapshot:
+                        snaps_to_unlink.append(row.snapshot)
+                    s.delete(row)
+                    deleted_events += 1
+                old_zones = s.scalars(select(ZoneEventRow).where(ZoneEventRow.at < ev_cutoff)).all()
+                for row in old_zones:
+                    if row.snapshot:
+                        snaps_to_unlink.append(row.snapshot)
+                    s.delete(row)
+                    deleted_events += 1
+
+            if snapshot_days and snapshot_days > 0:
+                snap_cutoff = ref - timedelta(days=int(snapshot_days))
+                snap_behaviors = s.scalars(
+                    select(BehaviorEvent).where(
+                        BehaviorEvent.snapshot.is_not(None),
+                        BehaviorEvent.started_at < snap_cutoff,
+                    )
+                ).all()
+                for row in snap_behaviors:
+                    snaps_to_unlink.append(row.snapshot)
+                    row.snapshot = None
+                snap_zones = s.scalars(
+                    select(ZoneEventRow).where(
+                        ZoneEventRow.snapshot.is_not(None),
+                        ZoneEventRow.at < snap_cutoff,
+                    )
+                ).all()
+                for row in snap_zones:
+                    snaps_to_unlink.append(row.snapshot)
+                    row.snapshot = None
+
+            s.commit()
+
+        # 鎖外刪除對應實體檔案與伴隨 _2.jpg
+        for rel in dict.fromkeys(snaps_to_unlink):
+            deleted_snapshots += self._unlink_snapshot(rel)
+
+        # 掃尾：刪除 snapshot_dir 內早於 snap_cutoff 的 YYYY-MM-DD 目錄殘留孤兒檔
+        if snapshot_days and snapshot_days > 0:
+            cutoff_date = (ref - timedelta(days=int(snapshot_days))).date()
+            root = self.snapshot_dir.resolve()
+            if root.is_dir():
+                for child in list(root.iterdir()):
+                    if not child.is_dir():
+                        continue
+                    try:
+                        folder_date = date.fromisoformat(child.name)
+                    except ValueError:
+                        continue
+                    if folder_date < cutoff_date:
+                        for f in list(child.glob("*.jpg")):
+                            try:
+                                f.unlink()
+                                deleted_snapshots += 1
+                            except OSError:
+                                pass
+                        self._rmdir_if_empty(child.resolve(), root)
+
+        if deleted_events or deleted_snapshots:
+            log.info("資料自動清理完成：刪除事件 %d 筆、截圖 %d 張", deleted_events, deleted_snapshots)
+        return {"deleted_events": deleted_events, "deleted_snapshots": deleted_snapshots}
 
     # ---------- 行為事件 ----------
     def open_behavior(self, *, start: float, person_no: int, person_name: str | None, behavior: str,
@@ -175,8 +324,16 @@ class EventStore:
                 row.ended_at = row.started_at + timedelta(seconds=row.duration_s)
             s.commit()
 
-    def list_behaviors(self, *, limit: int = 50, offset: int = 0, behavior: str | None = None,
-                       since: datetime | None = None, until: datetime | None = None) -> tuple[int, list[dict]]:
+    def list_behaviors(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        behavior: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        false_positive: bool | None = None,
+    ) -> tuple[int, list[dict]]:
         with self._session() as s:
             q = select(BehaviorEvent)
             if behavior:
@@ -185,9 +342,33 @@ class EventStore:
                 q = q.where(BehaviorEvent.started_at >= since.astimezone(timezone.utc).replace(tzinfo=None))
             if until:
                 q = q.where(BehaviorEvent.started_at < until.astimezone(timezone.utc).replace(tzinfo=None))
+            if false_positive is not None:
+                q = q.where(BehaviorEvent.false_positive.is_(false_positive))
             total = s.scalar(select(func.count()).select_from(q.subquery())) or 0
             rows = s.scalars(q.order_by(BehaviorEvent.started_at.desc()).limit(limit).offset(offset)).all()
             return total, [r.to_dict() for r in rows]
+
+    def set_behavior_feedback(
+        self,
+        event_id: int,
+        *,
+        false_positive: bool,
+        feedback_label: str | None = None,
+        feedback_note: str | None = None,
+    ) -> dict | None:
+        with self._lock, self._session() as s:
+            row = s.get(BehaviorEvent, event_id)
+            if row is None:
+                return None
+            row.false_positive = bool(false_positive)
+            if false_positive:
+                row.feedback_label = (feedback_label or "").strip() or None
+                row.feedback_note = (feedback_note or "").strip() or None
+            else:
+                row.feedback_label = None
+                row.feedback_note = None
+            s.commit()
+            return row.to_dict()
 
     # ---------- 進出事件 ----------
     def add_zone_event(self, *, ts: float, person_no: int, person_name: str | None, direction: str,
@@ -210,15 +391,42 @@ class EventStore:
                     row.snapshot = snapshot
                 s.commit()
 
-    def list_zone_events(self, *, limit: int = 50, offset: int = 0,
-                         since: datetime | None = None) -> tuple[int, list[dict]]:
+    def list_zone_events(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        since: datetime | None = None,
+        intrusion_only: bool = False,
+        false_positive: bool | None = None,
+    ) -> tuple[int, list[dict]]:
         with self._session() as s:
             q = select(ZoneEventRow)
             if since:
                 q = q.where(ZoneEventRow.at >= since.astimezone(timezone.utc).replace(tzinfo=None))
+            if intrusion_only:
+                q = q.where(ZoneEventRow.intrusion.is_(True))
+            if false_positive is not None:
+                q = q.where(ZoneEventRow.false_positive.is_(false_positive))
             total = s.scalar(select(func.count()).select_from(q.subquery())) or 0
             rows = s.scalars(q.order_by(ZoneEventRow.at.desc()).limit(limit).offset(offset)).all()
             return total, [r.to_dict() for r in rows]
+
+    def set_zone_feedback(
+        self,
+        zone_event_id: int,
+        *,
+        false_positive: bool,
+        feedback_note: str | None = None,
+    ) -> dict | None:
+        with self._lock, self._session() as s:
+            row = s.get(ZoneEventRow, zone_event_id)
+            if row is None:
+                return None
+            row.false_positive = bool(false_positive)
+            row.feedback_note = ((feedback_note or "").strip() or None) if false_positive else None
+            s.commit()
+            return row.to_dict()
 
     def zone_counts(self, since: datetime) -> dict:
         with self._session() as s:

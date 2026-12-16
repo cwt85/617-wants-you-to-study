@@ -123,3 +123,54 @@ def test_disabled_does_nothing(env):
     ident.update_config({**CFG, "enabled": False})
     see(ident, 1, 0); see(ident, 1, 1)
     assert store.list_people() == []
+
+
+def test_same_frame_two_people_cannot_share_face_id(env):
+    """同幀兩人就算都像 P001，也不得同時指派同一個 face_id。"""
+    _, _, models, ident, _ = env
+    see(ident, 1, 0)
+    a = see(ident, 1, 1)  # 建立 P001
+    ident.reset()
+    # 同幀出現 #10 與 #11，兩人都回傳同一個 embedding；連續多幀也不應把 #11 建出重複分身 P002
+    for t in (10, 11, 12):
+        p10 = person(upright(dx=0), track_id=10, number=10)
+        p11 = person(upright(dx=300), track_id=11, number=11)
+        ident.identify(IMAGE, [p10, p11], t)
+        assigned = [p.face_id for p in (p10, p11) if p.face_id is not None]
+        assert assigned == [a.face_id]
+    assert len(ident.store.list_people()) == 1  # 不應生出幽靈分身 P002
+
+
+def test_capture_ignores_edge_neighbor_face(tmp_path):
+    """頭部裁切內若有中心臉與邊緣旁人臉，應挑中心臉；若只有邊緣旁人臉則忽略。"""
+
+    class MultiFaceModels:
+        def __init__(self, mode: str):
+            self.mode = mode
+            self.picked_x = None
+
+        def detect(self, image):
+            h, w = image.shape[:2]
+            # 邊緣高分臉（靠近左邊界 x=2）
+            edge = [2, h * 0.4, 24, 24, 9, h * 0.4 + 8, 19, h * 0.4 + 8, 14, h * 0.4 + 14, 10, h * 0.4 + 20, 18, h * 0.4 + 20, 0.99]
+            if self.mode == "edge_only":
+                return np.array([edge], np.float32)
+            # 中心略低分臉
+            cx, cy = w * 0.5 - 12, h * 0.5 - 12
+            center = [cx, cy, 24, 24, cx + 7, cy + 8, cx + 17, cy + 8, cx + 12, cy + 14, cx + 8, cy + 20, cx + 16, cy + 20, 0.85]
+            return np.array([edge, center], np.float32)
+
+        def embed(self, image, face):
+            self.picked_x = float(face[0])
+            return unit(1), np.zeros((112, 112, 3), np.uint8)
+
+    events = EventStore(tmp_path / "d")
+    store = FaceStore(events)
+    m_both = MultiFaceModels("both")
+    ident_both = FaceIdentifier(CFG, store, models_factory=lambda: m_both)
+    hit = ident_both._capture(IMAGE, person(upright(), number=1))
+    assert hit is not None and m_both.picked_x > 20  # 挑中心臉而非邊緣 x=2
+
+    m_edge = MultiFaceModels("edge_only")
+    ident_edge = FaceIdentifier(CFG, store, models_factory=lambda: m_edge)
+    assert ident_edge._capture(IMAGE, person(upright(), number=1)) is None

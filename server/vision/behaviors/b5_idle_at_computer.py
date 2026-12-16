@@ -9,6 +9,7 @@ VLM_ACTIVITY = "idle_at_computer"
 
 
 def evaluate(f: PersonFeatures, rules: dict) -> tuple[bool, float]:
-    if f.vlm_activity == VLM_ACTIVITY:
+    ttl = rules.get("vlm_confirm_ttl_seconds", 30)
+    if f.vlm_activity == VLM_ACTIVITY and (f.vlm_age is None or f.vlm_age <= ttl):
         return True, 0.7
     return False, 0.0

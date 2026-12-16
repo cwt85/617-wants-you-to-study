@@ -34,6 +34,8 @@ from .detect import Detector
 from .events import EventStore
 from .faces import FaceIdentifier
 from .faces.store import FaceStore
+from .health import HealthMonitor
+from .schedule import is_monitoring_time
 from .sources import FrameSource, create_source
 from .track import DailyNumberer
 from .types import Box, Frame, Person, format_duration
@@ -102,12 +104,28 @@ class Pipeline:
         # 執行狀態
         self._thread: threading.Thread | None = None
         self._running = False
+        self._stopped_intentionally = False
+        self._started_mono = time.monotonic()
+        self._last_frame_mono: float | None = None
+        self._consecutive_errors = 0
         self._frame_count = 0
         self._objects: list[Box] = []
         self._fps = 0.0
         self._last_ts: float | None = None
         self._vlm_anchors: dict[int, tuple[float, tuple[float, float], float, float]] = {}
+        self._vlm_recheck_pending: set[int] = set()
+        self._vlm_newcomer_sent: set[int] = set()
+        self._prev_motion_gray: np.ndarray | None = None
+        self._last_person_ts: float | None = None
+        self._last_detect_ts: float = float("-inf")
+        self._last_idle_publish_ts: float = float("-inf")
+        self._idle_active = False
+        self._monitoring_active = True
+        self._schedule_reason: str | None = None
+        self._last_cleanup_day: str | None = None
+        self._cleanup_lock = threading.Lock()
         self.last_error: str | None = None
+        self.health = HealthMonitor(self, cfg.get("health"), on_maintenance=self._run_retention_cleanup)
 
         # 給網頁的最新狀態
         self._state_lock = threading.Lock()
@@ -123,6 +141,7 @@ class Pipeline:
             bool(self.cfg.get("alerts.telegram.enabled")),
             Config.secret("TELEGRAM_BOT_TOKEN"),
             Config.secret("TELEGRAM_CHAT_ID"),
+            admin_chat_id=Config.secret("TELEGRAM_ADMIN_CHAT_ID"),
         )
 
     def _make_intrusion_detector(self) -> IntrusionDetector:
@@ -143,7 +162,11 @@ class Pipeline:
     def _apply_light_config(self) -> None:
         """可以不重啟就套用的設定：門檻、規則參數、多模態、入口區。"""
         self.thresholds = behaviors.thresholds_from_config(self.cfg.get("behaviors", {}))
-        self.rules = self.cfg.get("rules", {})
+        self.rules = dict(self.cfg.get("rules", {}) or {})
+        # 統一以 vlm.result_ttl_seconds 作為 VLM 有效秒數單一來源
+        vlm_ttl = self.cfg.get("vlm.result_ttl_seconds")
+        if vlm_ttl is not None:
+            self.rules["vlm_confirm_ttl_seconds"] = float(vlm_ttl)
         self.features.update_rules(self.rules)
         self.timer.grace = float(self.cfg.get("analysis.grace_seconds", 5))
         self.timer.repeat = float(self.cfg.get("alerts.repeat_minutes", 5)) * 60
@@ -151,6 +174,9 @@ class Pipeline:
         self.timer.stage2 = float(self.cfg.get("alerts.stage2_seconds", 60) or 0)
         self.numberer.lost_seconds = float(self.cfg.get("analysis.track_lost_seconds", 10))
         self.min_brightness = float(self.cfg.get("analysis.min_brightness", 0) or 0)
+        self.idle_fps = float(self.cfg.get("analysis.idle_fps", 1.0) or 0)
+        self.idle_after_seconds = float(self.cfg.get("analysis.idle_after_seconds", 5.0) or 0)
+        self.motion_threshold = float(self.cfg.get("analysis.motion_threshold", 0.008) or 0.008)
         self.vlm.update_config(self.cfg.get("vlm"))
         self.counter.set_polygon(self.cfg.get("zones.entrance") or [])
         self.faces.update_config(self.cfg.get("faces"))
@@ -158,10 +184,15 @@ class Pipeline:
         self._entry_frames.capture_seconds = float(self.cfg.get("zones.intrusion_capture_seconds", 4.0))
         self.intrusion.window_before = float(self.cfg.get("zones.swipe_window_before_seconds", 60))
         self.intrusion.window_after = float(self.cfg.get("zones.swipe_window_after_seconds", 10))
+        if hasattr(self, "health"):
+            self.health.update_config(self.cfg.get("health"))
 
     def apply_config(self, old: dict, new: dict) -> None:
         """網頁存檔後呼叫。影像來源或模型改了就重啟分析執行緒，其他直接套用。"""
         self._apply_light_config()
+        if old.get("retention") != new.get("retention"):
+            with self._cleanup_lock:
+                self._last_cleanup_day = None
         if old.get("alerts") != new.get("alerts"):
             self.notifier = self._make_notifier()
         if (old.get("zones", {}).get("swipe_source") != new.get("zones", {}).get("swipe_source")
@@ -177,11 +208,51 @@ class Pipeline:
     def start(self) -> None:
         if self._running:
             return
+        self._stopped_intentionally = False
+        self._started_mono = time.monotonic()
+        self._last_frame_mono = None
+        self._consecutive_errors = 0
         self._running = True
         self._thread = threading.Thread(target=self._loop, name="pipeline", daemon=True)
         self._thread.start()
+        self.health.start()
+        threading.Thread(target=self._run_retention_cleanup, name="cleanup", daemon=True).start()
+
+    def _run_retention_cleanup(self) -> None:
+        """每天最多自動執行一次過期截圖與事件清理（加鎖避免啟動與定期維護同時重入）。"""
+        with self._cleanup_lock:
+            today = datetime.now(ZoneInfo(self.cfg.get("timezone", "Asia/Taipei"))).strftime("%Y-%m-%d")
+            if self._last_cleanup_day == today:
+                return
+            ret = self.cfg.get("retention") or {}
+            snap_days = ret.get("snapshot_days")
+            ev_days = ret.get("event_days")
+            if not snap_days and not ev_days:
+                self._last_cleanup_day = today
+                return
+            try:
+                self.store.cleanup(snapshot_days=snap_days, event_days=ev_days)
+                self._last_cleanup_day = today
+            except Exception:
+                log.exception("自動清理過期資料失敗")
+
+    def _on_day_reset(self, now: float) -> None:
+        """跨日 0 點歸零：暗光模式與正常模式共用，避免關燈跨日時漏做歸零。"""
+        log.info("跨日，編號歸零")
+        for ev in self.timer.end_all():
+            self._handle_timer_event(ev, None, now)
+        self.vlm.reset()
+        self.counter.reset()
+        self.features.forget()
+        self.faces.reset()
+        self.timer.reset_history()
+        self._vlm_anchors.clear()
+        self._vlm_recheck_pending.clear()
+        self._vlm_newcomer_sent.clear()
 
     def stop(self) -> None:
+        self._stopped_intentionally = True
+        self.health.stop()
         self._running = False
         if self._thread:
             self._thread.join(timeout=10)
@@ -218,8 +289,11 @@ class Pipeline:
                         break
                     continue
                 try:
+                    self._last_frame_mono = time.monotonic()
                     self.process(frame)
+                    self._consecutive_errors = 0
                 except Exception as exc:  # 單張出錯不要讓整個系統停掉
+                    self._consecutive_errors += 1
                     self.last_error = f"{type(exc).__name__}: {exc}"
                     log.exception("處理畫面失敗")
         finally:
@@ -236,14 +310,59 @@ class Pipeline:
         h, w = frame.image.shape[:2]
         self._update_fps(now)
 
-        # 0) 暗光保護：關燈後畫面極暗，跳過偵測與人臉建檔避免椅子雜物變幽靈人臉
+        # 0) 暗光保護：關燈後畫面極暗，跳過偵測與人臉建檔，但仍處理跨日歸零、事件收尾與追蹤離場
         if self.min_brightness > 0 and _frame_brightness(frame.image) < self.min_brightness:
-            annotated = self.render(frame.image, [], dark=True)
-            self._publish(annotated, [], (w, h), now)
+            day_reset, gone = self.numberer.assign([], now)
+            if day_reset:
+                self._on_day_reset(now)
+            timer_events = self.timer.step(now, {}, self.thresholds)
+            for ev in timer_events:
+                self._handle_timer_event(ev, None, now)
+            self._handle_zones([], gone, (w, h), now, frame.image, {})
+            if gone:
+                gone_nums = {g.number for g in gone}
+                self.features.forget(gone_nums)
+                self.faces.forget(gone_nums)
+                for n in gone_nums:
+                    self._vlm_anchors.pop(n, None)
+                    self._vlm_recheck_pending.discard(n)
+                    self._vlm_newcomer_sent.discard(n)
+            self._idle_active = False
+            self._prev_motion_gray = None
+            min_pub_gap = 1.0 / max(self.idle_fps, 0.5) if self.idle_fps > 0 else 0.0
+            if now - self._last_idle_publish_ts >= min_pub_gap:
+                self._last_idle_publish_ts = now
+                annotated = self.render(frame.image, [], dark=True)
+                self._publish(annotated, [], (w, h), now)
+            return timer_events
+
+        # 0.5) 無人靜止降頻省 CPU：空畫面且無待結算追蹤／事件時，沒動靜就降到 idle_fps，入口區有動靜當幀立刻喚醒
+        moved = self._has_motion(frame.image)
+        if self._last_person_ts is None:
+            self._last_person_ts = now
+        can_idle = (
+            self.idle_fps > 0
+            and not moved
+            and (now - self._last_person_ts >= self.idle_after_seconds)
+            and not self.numberer.active_numbers
+            and not self.timer.has_active_episodes
+        )
+        if can_idle and (now - self._last_detect_ts < 1.0 / self.idle_fps):
+            self._idle_active = True
+            self._handle_zones([], [], (w, h), now, frame.image, {})
+            if now - self._last_idle_publish_ts >= 1.0 / max(self.idle_fps, 0.5):
+                self._last_idle_publish_ts = now
+                annotated = self.render(frame.image, [], idle=True)
+                self._publish(annotated, [], (w, h), now)
             return []
+
+        self._idle_active = False
+        self._last_detect_ts = now
 
         # 1) 偵測
         people = self.detector.detect_people(frame)
+        if people:
+            self._last_person_ts = now
         if self._frame_count % self.object_every_n == 0:
             self._objects = self.detector.detect_objects(frame)
         self._frame_count += 1
@@ -251,44 +370,94 @@ class Pipeline:
         # 2) 每日編號
         day_reset, gone = self.numberer.assign(people, now)
         if day_reset:
-            log.info("跨日，編號歸零")
-            for ev in self.timer.end_all():
-                self._handle_timer_event(ev, None, now)
-            self.vlm.reset()
-            self.counter.reset()
-            self.features.forget()
-            self.faces.reset()
-            self.timer.reset_history()
-            self._vlm_anchors.clear()
+            self._on_day_reset(now)
 
-        # 2.5) 人臉歸人：認出來的人，畫面和事件改用名字或代號
+        # 2.5) 人臉歸人：認出來的人，畫面和事件改用名字或代號（24 小時運行，讓非監控時段的進出與闖空門也能認人）
         self.faces.identify(frame.image, people, now)
+
+        # 2.8) 排程與休息時段：非監控時段／休息時段停用摸魚計時與 VLM，進出與闖空門維持 24 小時
+        monitoring_now, schedule_reason = is_monitoring_time(
+            now, self.cfg.get("schedule"), self.cfg.get("timezone", "Asia/Taipei")
+        )
+        by_number = {p.number: p for p in people}
+        if not monitoring_now:
+            ended: list[TimerEvent] = []
+            if self._monitoring_active:
+                log.info("進入%s，暫停摸魚警報與多模態分析", "休息時段" if schedule_reason == "break" else "非監控時段")
+                for ev in self.timer.end_all():
+                    self._handle_timer_event(ev, None, now)
+                    ended.append(ev)
+                self.timer.reset_history()
+                self.vlm.reset()
+                self._vlm_anchors.clear()
+                self._vlm_recheck_pending.clear()
+                self._vlm_newcomer_sent.clear()
+            self._monitoring_active = False
+            self._schedule_reason = schedule_reason
+            for p in people:
+                p.behaviors = {}
+            annotated = self.render(frame.image, people, now=now, schedule_reason=schedule_reason)
+            self._handle_zones(people, gone, (w, h), now, frame.image, by_number)
+            gone_nums = {g.number for g in gone}
+            self.features.forget(gone_nums)
+            self.faces.forget(gone_nums)
+            for n in gone_nums:
+                self._vlm_anchors.pop(n, None)
+                self._vlm_recheck_pending.discard(n)
+                self._vlm_newcomer_sent.discard(n)
+            self._publish(annotated, people, (w, h), now)
+            return ended
+
+        self._monitoring_active = True
+        self._schedule_reason = None
 
         # 3) 特徵 + 姿勢變化保護（人一旦站起或大移動，立刻撤銷舊的 VLM 摸魚標籤）
         feats = {}
-        posture_broken = False
         for p in people:
             r = self.vlm.get(p.number, now)
             if r is not None and r.activity not in WHITELIST_ACTIVITIES:
                 if self._posture_broke(p, r.timestamp):
                     inv = getattr(self.vlm, "invalidate", None)
                     if inv:
-                        inv(p.number)
+                        try:
+                            inv(p.number, now)
+                        except TypeError:
+                            inv(p.number)
                     self._vlm_anchors.pop(p.number, None)
+                    self._vlm_recheck_pending.add(p.number)
                     r = None
-                    posture_broken = True
             else:
                 self._vlm_anchors.pop(p.number, None)
 
             feats[p.number] = self.features.compute(
                 p, self._objects, now, r.activity if r else None, r.timestamp if r else None)
 
-        # 4) 多模態（背景執行）：有人的時候定時送；出現候選或姿勢剛改變時提早送
-        refresh = self.cfg.get("vlm.confirm_refresh_seconds", 10)
-        urgent = posture_broken or any(
-            f.needs_vlm_confirm and (f.vlm_age is None or f.vlm_age > refresh) for f in feats.values()
-        )
-        self.vlm.maybe_submit(frame.image, people, now, urgent=urgent)
+        # 4) 多模態雙速輪詢（背景執行）：平時每 interval_seconds；姿勢剛變動、新人首輪、摸魚中或當幀可疑姿態提早送出
+        interval = float(self.cfg.get("vlm.interval_seconds", 12))
+        raw_refresh = float(self.cfg.get("vlm.confirm_refresh_seconds", 6))
+        refresh = min(raw_refresh, max(1.0, interval - 1.0))
+
+        def _is_urgent_feat(num: int, f) -> bool:
+            if f.vlm_age is None:
+                # 每個新編號只走一次急件快速通道，避免模型持續漏回半身人時永遠每 4 秒狂打 API
+                return num not in self._vlm_newcomer_sent
+            if f.vlm_age <= refresh:
+                return False
+            if f.vlm_activity is not None and f.vlm_activity not in WHITELIST_ACTIVITIES:
+                return True
+            suspicious_now = (
+                f.phone_candidate
+                or f.lying_candidate
+                or (f.head_drop is not None and f.head_drop >= 0.0)
+            )
+            return suspicious_now
+
+        urgent = bool(self._vlm_recheck_pending) or any(_is_urgent_feat(n, f) for n, f in feats.items())
+        if self.vlm.maybe_submit(frame.image, people, now, urgent=urgent):
+            self._vlm_recheck_pending.clear()
+            for p in people:
+                if p.number is not None:
+                    self._vlm_newcomer_sent.add(p.number)
 
         # 5) 行為判定與計時（同一人優先以人臉 id 共用冷卻與第二階段累計）
         results: dict[int, dict[str, tuple[bool, float]]] = {}
@@ -302,7 +471,6 @@ class Pipeline:
         for p in people:
             p.behaviors = ongoing.get(p.number, {})
         annotated = self.render(frame.image, people, now=now)
-        by_number = {p.number: p for p in people}
         for ev in timer_events:
             self._handle_timer_event(ev, annotated, now, by_number.get(ev.episode.number))
         self._refresh_ongoing(now)
@@ -314,10 +482,37 @@ class Pipeline:
         self.faces.forget(gone_nums)
         for n in gone_nums:
             self._vlm_anchors.pop(n, None)
+            self._vlm_recheck_pending.discard(n)
+            self._vlm_newcomer_sent.discard(n)
 
         # 7) 發布給網頁
         self._publish(annotated, people, (w, h), now)
         return timer_events
+
+    def _has_motion(self, image: np.ndarray) -> bool:
+        """極輕量動靜偵測（160x120 灰階差分，< 0.5ms）；入口區採更高靈敏度避免漏偵測剛進門的人。"""
+        small = cv2.resize(image, (160, 120), interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
+        gray = cv2.GaussianBlur(gray, (5, 5), 0)
+        prev = self._prev_motion_gray
+        self._prev_motion_gray = gray
+        if prev is None or prev.shape != gray.shape:
+            return True
+        diff = cv2.absdiff(gray, prev)
+        changed = diff >= 18
+        if float(changed.mean()) >= self.motion_threshold:
+            return True
+        if self.counter.enabled:
+            xs = [pt[0] for pt in self.counter.polygon]
+            ys = [pt[1] for pt in self.counter.polygon]
+            x1 = max(0, int(min(xs) * 160))
+            x2 = min(160, max(x1 + 1, int(math.ceil(max(xs) * 160))))
+            y1 = max(0, int(min(ys) * 120))
+            y2 = min(120, max(y1 + 1, int(math.ceil(max(ys) * 120))))
+            roi = changed[y1:y2, x1:x2]
+            if roi.size > 0 and float(roi.mean()) >= self.motion_threshold * 0.5:
+                return True
+        return False
 
     def _posture_broke(self, p: Person, vlm_ts: float) -> bool:
         """檢查這個人從 VLM 判斷當下到現在，有沒有站起來或大幅移位。"""
@@ -379,14 +574,18 @@ class Pipeline:
             )
             ep.extra["db_refreshed"] = now
             if evidence is not None:
-                self.notifier.send_photo(evidence, behavior_message(label, name, description, ev.duration))
+                msg_dur = ev.total_duration if ev.total_duration is not None else ev.duration
+                self.notifier.send_photo(
+                    evidence,
+                    behavior_message(label, name, description, msg_dur, cumulative=ev.cumulative),
+                )
 
         elif ev.action == Action.REPEAT:
             if ep.event_id is not None:
                 self.store.update_behavior(ep.event_id, duration=ev.duration, confidence=ep.confidence,
                                            description=description, alert_sent=True)
             else:
-                # 延續自冷卻期後進入第二階段：補開一筆資料庫紀錄與截圖
+                # 延續自冷卻期後進入第二階段：補開一筆資料庫紀錄與截圖（起點與時長為本次真實連續時段）
                 snapshot = self.store.save_snapshot(evidence, now, f"{ep.code}_{ep.number}") if evidence is not None else None
                 ep.event_id = self.store.open_behavior(
                     start=ep.start, person_no=ep.number, person_name=person.name if person else None,
@@ -395,7 +594,11 @@ class Pipeline:
                 )
                 ep.extra["db_refreshed"] = now
             if evidence is not None:
-                self.notifier.send_photo(evidence, behavior_message(label, name, description, ev.duration))
+                msg_dur = ev.total_duration if ev.total_duration is not None else ev.duration
+                self.notifier.send_photo(
+                    evidence,
+                    behavior_message(label, name, description, msg_dur, cumulative=ev.cumulative),
+                )
 
         elif ev.action == Action.END:
             # 行為結束只寫紀錄，不通知（規格 2.5）
@@ -406,7 +609,7 @@ class Pipeline:
 
     def _refresh_ongoing(self, now: float) -> None:
         """進行中且已警報的事件，定期把持續秒數寫回資料庫，網頁事件列表才看得到最新長度。"""
-        for ep in list(self.timer._episodes.values()):
+        for ep in self.timer.active_episodes:
             if ep.event_id is None:
                 continue
             if now - ep.extra.get("db_refreshed", 0) >= DB_REFRESH_SECONDS:
@@ -431,13 +634,20 @@ class Pipeline:
             log.info("%s #%s", "進場" if ze.direction == "in" else "離場", ze.number)
             if ze.direction == "in":
                 ze.row_id = row_id  # type: ignore[attr-defined]
+                ze.person_name = name
                 self.intrusion.add_entry(ze)
                 p = by_number.get(ze.number)
                 self._entry_frames.start(row_id, ze.number, ze.timestamp, raw_image,
                                          box=p.xyxy if p else None, has_face=face_id is not None)
 
+        # 若待檢查的進場者在離場前才剛認出臉，補記姓名避免離場忘記追蹤後退回 #編號
+        for pending_ze in self.intrusion.pending_entries:
+            _, cur_name = self.faces.name_of(pending_ze.number)
+            if cur_name:
+                pending_ze.person_name = cur_name
+
         checked = self.intrusion.check(now)
-        pending_ids = {getattr(e, "row_id", None) for e in self.intrusion._pending}
+        pending_ids = {getattr(e, "row_id", None) for e in self.intrusion.pending_entries}
         min_gap = float(self.cfg.get("zones.intrusion_min_gap_seconds", 1.0))
         for ze in checked:
             row_id = getattr(ze, "row_id", None)
@@ -449,20 +659,35 @@ class Pipeline:
                 self.store.mark_intrusion(row_id, snapshot)
             if self.cfg.get("zones.intrusion_alert") and pair:
                 _, cur_name = self.faces.name_of(ze.number)
-                who_label = cur_name or f"#{ze.number}"
+                who_label = cur_name or ze.person_name or f"#{ze.number}"
                 self.notifier.send_photos(pair, f"{who_label} 進場，但沒有對應的刷卡紀錄")
         self._entry_frames.prune({pid for pid in pending_ids if pid is not None})
 
     # ---------- 畫面標註與發布 ----------
-    def render(self, image: np.ndarray, people: list[Person], dark: bool = False, now: float | None = None) -> np.ndarray:
+    def render(
+        self,
+        image: np.ndarray,
+        people: list[Person],
+        dark: bool = False,
+        now: float | None = None,
+        idle: bool = False,
+        schedule_reason: str | None = None,
+    ) -> np.ndarray:
         """畫出入口區、每個人的框、編號、行為與累計秒數。"""
         out = image.copy()
         h, w = out.shape[:2]
         if self.counter.enabled:
             pts = np.array([[int(x * w), int(y * h)] for x, y in self.counter.polygon], np.int32)
-            overlay = out.copy()
-            cv2.fillPoly(overlay, [pts], COLOR_ZONE)
-            out = cv2.addWeighted(overlay, 0.2, out, 0.8, 0)
+            # 只對入口多邊形外接矩形 ROI 做半透明混合，避免每幀拷貝整張大圖
+            rx1 = max(0, int(pts[:, 0].min()))
+            ry1 = max(0, int(pts[:, 1].min()))
+            rx2 = min(w, int(pts[:, 0].max()) + 1)
+            ry2 = min(h, int(pts[:, 1].max()) + 1)
+            if rx2 > rx1 and ry2 > ry1:
+                roi = out[ry1:ry2, rx1:rx2]
+                overlay = roi.copy()
+                cv2.fillPoly(overlay, [pts - np.array([[rx1, ry1]], np.int32)], COLOR_ZONE)
+                out[ry1:ry2, rx1:rx2] = cv2.addWeighted(overlay, 0.2, roi, 0.8, 0)
             cv2.polylines(out, [pts], True, COLOR_ZONE, 2)
 
         for p in people:
@@ -490,6 +715,12 @@ class Pipeline:
         info = f"{self._fps:.1f} fps  people {len(people)}"
         if dark:
             info += "  [DARK PAUSED]"
+        elif schedule_reason == "break":
+            info += "  [BREAK]"
+        elif schedule_reason == "off_hours":
+            info += "  [OFF-HOURS]"
+        elif idle:
+            info += "  [IDLE]"
         if self.counter.enabled:
             info += f"  in {self.counter.count_in} out {self.counter.count_out}  room {self.counter.occupancy}"
         (tw, th), baseline = cv2.getTextSize(info, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
@@ -563,4 +794,7 @@ class Pipeline:
             "source_type": self.cfg.get("source.type"),
             "source_connected": getattr(source, "connected", None),
             "error": self.last_error,
+            "health": self.health.snapshot(),
+            "monitoring_active": self._monitoring_active,
+            "schedule_reason": self._schedule_reason,
         }

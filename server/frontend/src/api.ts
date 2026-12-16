@@ -28,6 +28,9 @@ export interface LiveState {
   source_type: string;
   source_connected: boolean | null;
   error: string | null;
+  health?: Record<string, { status: "ok" | "failing"; detail: string }>;
+  monitoring_active?: boolean;
+  schedule_reason?: "break" | "off_hours" | null;
 }
 
 export interface BehaviorEvent {
@@ -42,6 +45,9 @@ export interface BehaviorEvent {
   description: string | null;
   snapshot: string | null;
   alerts_sent: number;
+  false_positive?: boolean;
+  feedback_label?: string | null;
+  feedback_note?: string | null;
 }
 
 export interface ZoneEvent {
@@ -52,6 +58,8 @@ export interface ZoneEvent {
   direction: "in" | "out";
   intrusion: boolean;
   snapshot: string | null;
+  false_positive?: boolean;
+  feedback_note?: string | null;
 }
 
 export interface FacePhoto {
@@ -106,12 +114,30 @@ export const api = {
   login: (password: string) => request<{ authenticated: boolean }>("/api/login", postJson({ password })),
   logout: () => request<{ authenticated: boolean }>("/api/logout", { method: "POST" }),
   state: () => request<LiveState>("/api/state"),
-  events: (params: { limit?: number; offset?: number; behavior?: string }) => {
+  events: (params: { limit?: number; offset?: number; behavior?: string; false_positive?: boolean }) => {
     const q = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => v !== undefined && v !== "" && q.set(k, String(v)));
     return request<Page<BehaviorEvent>>(`/api/events?${q}`);
   },
-  zoneEvents: (limit = 50, offset = 0) => request<Page<ZoneEvent>>(`/api/zone-events?limit=${limit}&offset=${offset}`),
+  setBehaviorFeedback: (
+    id: number,
+    body: { false_positive: boolean; feedback_label?: string | null; feedback_note?: string | null },
+  ) =>
+    request<BehaviorEvent>(`/api/events/${id}/feedback`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  zoneEvents: (limit = 50, offset = 0, intrusionOnly = false) =>
+    request<Page<ZoneEvent>>(
+      `/api/zone-events?limit=${limit}&offset=${offset}${intrusionOnly ? "&intrusion_only=true" : ""}`,
+    ),
+  setZoneFeedback: (id: number, body: { false_positive: boolean; feedback_note?: string | null }) =>
+    request<ZoneEvent>(`/api/zone-events/${id}/feedback`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
   faces: () => request<{ enabled: boolean; items: FacePerson[] }>("/api/faces"),
   renameFace: (id: number, name: string) =>
     request<{ ok: boolean }>(`/api/faces/${id}`, {

@@ -53,25 +53,53 @@ class DailyNumberer:
         day_reset = self._check_new_day(now)
 
         seen_numbers: set[int] = set()
+        seen_tids: set[int] = set()
         new_people: list[Person] = []
-        # 1) 已知的 track_id 直接沿用編號
+        # 1) 已知的 track_id 直接沿用編號（同幀重複 track_id 視為獨立新人，避免覆寫對照表）
         for p in people:
-            num = self._tid_to_num.get(p.track_id)
+            num = self._tid_to_num.get(p.track_id) if p.track_id not in seen_tids else None
             if num is not None and num in self._states and num not in seen_numbers:
                 p.number = num
                 seen_numbers.add(num)
+                seen_tids.add(p.track_id)
             else:
                 new_people.append(p)
 
-        # 2) 新的 track_id：嘗試接回剛消失的編號（找最近的）
-        for p in new_people:
-            num = self._rematch(p, now, seen_numbers)
-            if num is None:
+        # 2) 新的 track_id：用全域最小距離一對一配對剛消失的編號，避免多人交錯時先到先搶號
+        if new_people:
+            candidates: list[tuple[float, int, int]] = []
+            for idx, p in enumerate(new_people):
+                for num, st in self._states.items():
+                    if num in seen_numbers or now - st.last_seen > self.lost_seconds:
+                        continue
+                    if st.last_seen >= now:  # 同一張畫面裡還看得到的人，不可能是他
+                        continue
+                    dist = math.dist(p.center, st.center)
+                    if dist <= st.diag * self.rematch_ratio:
+                        candidates.append((dist, idx, num))
+            candidates.sort(key=lambda item: item[0])
+            matched_idx: set[int] = set()
+            for _, idx, num in candidates:
+                if idx in matched_idx or num in seen_numbers:
+                    continue
+                p = new_people[idx]
+                p.number = num
+                if p.track_id not in seen_tids:
+                    self._tid_to_num[p.track_id] = num
+                    seen_tids.add(p.track_id)
+                seen_numbers.add(num)
+                matched_idx.add(idx)
+
+            for idx, p in enumerate(new_people):
+                if idx in matched_idx:
+                    continue
                 num = self._next
                 self._next += 1
-            self._tid_to_num[p.track_id] = num
-            p.number = num
-            seen_numbers.add(num)
+                p.number = num
+                if p.track_id not in seen_tids:
+                    self._tid_to_num[p.track_id] = num
+                    seen_tids.add(p.track_id)
+                seen_numbers.add(num)
 
         # 3) 更新狀態
         for p in people:

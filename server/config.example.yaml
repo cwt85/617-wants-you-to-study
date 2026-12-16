@@ -29,6 +29,9 @@ analysis:
   grace_seconds: 5         # 行為中斷幾秒內算同一次事件
   track_lost_seconds: 10   # 追蹤跟丟幾秒內找回沿用原編號
   min_brightness: 30       # 畫面平均亮度低於此值視為關燈，暫停偵測（0 = 停用）
+  idle_fps: 1.0            # 空畫面且無動靜時的保底偵測頻率（0 = 停用省電降頻）
+  idle_after_seconds: 5    # 連續無人幾秒後進入省電降頻
+  motion_threshold: 0.008  # 畫面變動像素比例超過此值即立刻喚醒全速偵測（入口區門檻減半）
 
 behaviors:                 # 門檻秒數；null 代表停用
   B0_slacking: 12          # VLM 白名單排除（非讀書／用電腦、非走動）
@@ -70,12 +73,14 @@ vlm:
   enabled: false
   base_url: http://<vlm-host>/v1
   model: <model-name>      # 金鑰 VLM_API_KEY 放在 .env
-  interval_seconds: 8      # 畫面有人時，每幾秒送一張判斷是否讀書／用電腦
+  interval_seconds: 12     # 畫面有人且正常時，每幾秒送一張給 VLM
   timeout_seconds: 60
-  result_ttl_seconds: 30   # 多模態結果多久內算有效
-  confirm_min_gap_seconds: 5   # 姿勢剛變動時提早送出，兩次至少間隔幾秒
-  confirm_refresh_seconds: 10
+  result_ttl_seconds: 30   # 多模態結果多久內算有效（同時作為行為判定有效時間）
+  confirm_min_gap_seconds: 4   # 姿勢變動／可疑動作／新人時，提早確認的最短間隔
+  confirm_refresh_seconds: 6   # 可疑姿態或摸魚中超過此秒數即可走提早確認（須小於 interval_seconds）
   enable_thinking: false   # 關閉較快（約 2~4 秒／張），開啟較慢但較細
+  max_image_size: 960      # 送給 VLM 的長邊縮放上限（0 = 不縮放，證據截圖仍存原圖）
+  jpeg_quality: 80         # 送給 VLM 的 JPEG 壓縮品質
 
 zones:
   # 入口區多邊形，座標用 0~1 的比例（左上角為 0,0）。空陣列 = 不啟用進出計數
@@ -97,9 +102,30 @@ alerts:
   stage2_seconds: 60       # 第二階段累計門檻秒數（例如滿 60 秒提醒「已1分鐘」；0/null = 停用）
   repeat_minutes: 5        # 第二階段後仍未停止，每隔幾分鐘再提醒一次
 
+schedule:
+  enabled: false           # false = 24 小時啟用摸魚警報；true = 僅指定時段啟用（進出與未刷卡維持 24 小時）
+  days: [1, 2, 3, 4, 5]    # 1=週一 ... 7=週日
+  start: "09:00"           # 監控開始時間（HH:MM）
+  end: "22:00"             # 監控結束時間（HH:MM）
+  breaks:                  # 休息時段（這段期間暫停摸魚計時與 VLM）
+    - start: "12:00"
+      end: "13:30"
+
 door_api:
   enabled: false
   base_url: http://<door>:<port>  # 唯讀 Token 設在 .env 的 DOOR_READONLY_TOKEN（對應門禁的 CAMERA_READONLY_TOKEN）
+
+health:
+  enabled: true                # 系統異常／斷線／磁碟空間不足時發通知（可選設 TELEGRAM_ADMIN_CHAT_ID）
+  check_interval_seconds: 15   # 健康巡檢間隔秒數
+  startup_grace_seconds: 45    # 剛啟動時的寬限秒數，避免初始化期間誤報
+  stream_stall_seconds: 60     # 即時串流無新畫面超過幾秒視為斷線停格
+  remind_minutes: 60           # 持續異常時每隔幾分鐘重發一次提醒
+  min_disk_free_gb: 1.0        # 資料磁碟剩餘空間下限（GB，0 = 停用）
+
+retention:
+  snapshot_days: null          # 截圖保留天數（null 或 0 = 永久保留；設定如 30 即每天自動清理）
+  event_days: null             # 事件紀錄保留天數（null 或 0 = 永久保留；設定如 90 即每天自動清理）
 
 web:
   host: 127.0.0.1

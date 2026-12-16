@@ -150,6 +150,17 @@ export default function LivePage() {
               <span>{state.error}</span>
             </div>
           )}
+          {state?.health &&
+            Object.entries(state.health)
+              .filter(([, info]) => info.status === "failing")
+              .map(([name, info]) => (
+                <div key={name} className="mb-2 flex items-center gap-1.5 break-all text-xs text-rose-600">
+                  <IconAlert className="h-4 w-4 shrink-0" />
+                  <span>
+                    系統警示（{name}）：{info.detail}
+                  </span>
+                </div>
+              ))}
           <div className="flex flex-wrap items-center gap-2">
             {state ? (
               <>
@@ -157,6 +168,12 @@ export default function LivePage() {
                 <StatusBadge ok={state.source_connected} label={sourceLabel} />
                 <StatusBadge ok={state.vlm_enabled} label="多模態" />
                 <StatusBadge ok={state.telegram_enabled} label="Telegram" />
+                {state.monitoring_active === false && (
+                  <StatusBadge
+                    ok={null}
+                    label={state.schedule_reason === "break" ? "休息時段（僅計進出）" : "非監控時段（僅計進出）"}
+                  />
+                )}
                 <span className="font-mono-num ml-auto text-xs text-zinc-500">
                   {state.fps.toFixed(1)} 張／秒
                   {state.frame_size ? ` · ${state.frame_size[0]}×${state.frame_size[1]}` : ""}

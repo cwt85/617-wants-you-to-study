@@ -232,6 +232,125 @@ export default function SettingsPage() {
           </div>
         </Section>
 
+        <Section title="排程與休息時段" subtitle="只在指定時段啟用摸魚警報與多模態，進出與未刷卡維持 24 小時">
+          <SwitchRow
+            label="啟用時段排程"
+            hint="關閉時為 24 小時監控摸魚"
+            value={!!cfg.schedule?.enabled}
+            onChange={(v) => set(["schedule", "enabled"], v)}
+          />
+          {cfg.schedule?.enabled && (
+            <div className="space-y-3 border-t border-zinc-100 pt-3">
+              <div className="space-y-1">
+                <span className="block text-xs text-zinc-500">啟用星期</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    [1, "一"],
+                    [2, "二"],
+                    [3, "三"],
+                    [4, "四"],
+                    [5, "五"],
+                    [6, "六"],
+                    [7, "日"],
+                  ].map(([day, label]) => {
+                    const days: number[] = cfg.schedule?.days ?? [1, 2, 3, 4, 5];
+                    const active = days.includes(day as number);
+                    return (
+                      <button
+                        key={day}
+                        type="button"
+                        onClick={() => {
+                          const next = active
+                            ? days.filter((d) => d !== day)
+                            : [...days, day as number].sort((a, b) => a - b);
+                          set(["schedule", "days"], next);
+                        }}
+                        className={`cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition ${
+                          active
+                            ? "border-zinc-900 bg-zinc-900 text-white"
+                            : "border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50"
+                        }`}
+                      >
+                        週{label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="block space-y-1 text-xs text-zinc-500">
+                  <span>開始時間</span>
+                  <input
+                    type="time"
+                    value={cfg.schedule?.start ?? "09:00"}
+                    onChange={(e) => set(["schedule", "start"], e.target.value)}
+                    className="w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 text-sm text-zinc-900 outline-none focus:border-zinc-900"
+                  />
+                </label>
+                <label className="block space-y-1 text-xs text-zinc-500">
+                  <span>結束時間</span>
+                  <input
+                    type="time"
+                    value={cfg.schedule?.end ?? "22:00"}
+                    onChange={(e) => set(["schedule", "end"], e.target.value)}
+                    className="w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 text-sm text-zinc-900 outline-none focus:border-zinc-900"
+                  />
+                </label>
+              </div>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-zinc-500">休息時段（暫停摸魚警報）</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const list = [...(cfg.schedule?.breaks ?? []), { start: "12:00", end: "13:30" }];
+                      set(["schedule", "breaks"], list);
+                    }}
+                    className="cursor-pointer rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-xs text-zinc-700 hover:bg-zinc-50"
+                  >
+                    + 新增休息
+                  </button>
+                </div>
+                {(cfg.schedule?.breaks ?? []).map((b: { start: string; end: string }, idx: number) => (
+                  <div key={idx} className="flex items-center gap-1.5">
+                    <input
+                      type="time"
+                      value={b.start}
+                      onChange={(e) => {
+                        const list = [...(cfg.schedule?.breaks ?? [])];
+                        list[idx] = { ...b, start: e.target.value };
+                        set(["schedule", "breaks"], list);
+                      }}
+                      className="flex-1 rounded-lg border border-zinc-300 bg-white px-2 py-1 text-xs text-zinc-900 outline-none focus:border-zinc-900"
+                    />
+                    <span className="text-xs text-zinc-400">～</span>
+                    <input
+                      type="time"
+                      value={b.end}
+                      onChange={(e) => {
+                        const list = [...(cfg.schedule?.breaks ?? [])];
+                        list[idx] = { ...b, end: e.target.value };
+                        set(["schedule", "breaks"], list);
+                      }}
+                      className="flex-1 rounded-lg border border-zinc-300 bg-white px-2 py-1 text-xs text-zinc-900 outline-none focus:border-zinc-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const list = (cfg.schedule?.breaks ?? []).filter((_: unknown, i: number) => i !== idx);
+                        set(["schedule", "breaks"], list);
+                      }}
+                      className="cursor-pointer rounded-md border border-zinc-200 px-2 py-1 text-xs text-zinc-500 hover:bg-rose-50 hover:text-rose-600"
+                    >
+                      刪除
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </Section>
+
         <Section title="多模態模型">
           <SwitchRow
             label="啟用多模態模型"
@@ -242,6 +361,21 @@ export default function SettingsPage() {
           <NumberField label="送出間隔" unit="秒" value={cfg.vlm?.interval_seconds} onChange={(v) => set(["vlm", "interval_seconds"], v)} />
           <TextField label="API 網址" value={cfg.vlm?.base_url ?? ""} onChange={(v) => set(["vlm", "base_url"], v)} />
           <TextField label="模型名稱" value={cfg.vlm?.model ?? ""} onChange={(v) => set(["vlm", "model"], v)} />
+        </Section>
+
+        <Section title="資料保留與自動清理" subtitle="每天自動清理過期截圖與事件；設為 0 或留空代表永久保留（不影響人員人臉樣本）">
+          <NumberField
+            label="截圖保留天數"
+            unit="天"
+            value={cfg.retention?.snapshot_days ?? null}
+            onChange={(v) => set(["retention", "snapshot_days"], v === null ? null : Math.round(v))}
+          />
+          <NumberField
+            label="事件紀錄保留天數"
+            unit="天"
+            value={cfg.retention?.event_days ?? null}
+            onChange={(v) => set(["retention", "event_days"], v === null ? null : Math.round(v))}
+          />
         </Section>
 
         <Section title="影像來源與人臉歸人" subtitle="變更影像來源後會重新啟動分析">

@@ -16,6 +16,7 @@ import numpy as np
 import requests
 
 from .base import LatestFrameSource
+from ..types import Frame
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +49,40 @@ class MjpegSource(LatestFrameSource):
         self.url = url
         self.reconnect_seconds = reconnect_seconds
         self.connected = False
+        self._latest_jpg: bytes | None = None
+        self._latest_jpg_ts: float = 0.0
+
+    def _publish_jpg(self, jpg: bytes) -> None:
+        with self._cond:
+            self._latest_jpg = jpg
+            self._latest_jpg_ts = time.time()
+            self._seq += 1
+            self._cond.notify_all()
+
+    def read(self, timeout: float = 5.0) -> Frame | None:
+        """延遲解碼：背景只存最新原始 JPEG bytes，主迴圈真的取用時才做 cv2.imdecode，省掉被丟棄幀的解碼 CPU。"""
+        wait = self._last_read_ts + self.interval - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        deadline = time.time() + timeout
+        while True:
+            with self._cond:
+                while self._running and self._seq == self._read_seq:
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        return None
+                    self._cond.wait(remaining)
+                if self._latest_jpg is None or self._seq == self._read_seq:
+                    return None
+                self._read_seq = self._seq
+                jpg = self._latest_jpg
+                ts = self._latest_jpg_ts
+            image = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+            if image is not None:
+                self._last_read_ts = time.time()
+                return Frame(image=image, timestamp=ts)
+            if time.time() >= deadline:
+                return None
 
     def _grab_loop(self) -> None:
         while self._running:
@@ -63,10 +98,7 @@ class MjpegSource(LatestFrameSource):
                         buffer.extend(chunk)
                         frames = extract_jpegs(buffer)
                         if frames:
-                            # 一次收到多張時只解碼最新那張
-                            image = cv2.imdecode(np.frombuffer(frames[-1], np.uint8), cv2.IMREAD_COLOR)
-                            if image is not None:
-                                self._publish(image)
+                            self._publish_jpg(frames[-1])
                         if len(buffer) > MAX_BUFFER:
                             buffer.clear()
             except requests.RequestException as exc:
