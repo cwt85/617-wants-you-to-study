@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1300 815" role="img" aria-labelledby="t d"
+     font-family="'Noto Sans TC','Noto Sans CJK TC','PingFang TC','Microsoft JhengHei',sans-serif">
+  <title id="t">617-wants-you-to-study 系統架構圖</title>
+  <desc id="d">左側樹莓派提供鏡頭串流；中間伺服器分為介面層、分析層、資料層；上方是瀏覽器；右側是多模態模型、Telegram 與門禁系統。</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 10 5 0 10z" fill="#475569"/>
+    </marker>
+    <style>
+      .h { font-size: 17px; font-weight: 700; fill: #0f172a }  /* 區塊標題 */
+      .l { font-size: 14px; font-weight: 700 }                 /* 分層標題 */
+      .n { font-size: 15px; font-weight: 600; fill: #0f172a; text-anchor: middle }  /* 元件名稱 */
+      .s { font-size: 12px; fill: #475569; text-anchor: middle }  /* 元件說明 */
+      .e { font-size: 12px; fill: #334155; text-anchor: middle }  /* 連線說明 */
+      .c { fill: #fff; stroke-width: 1.2 }                     /* 元件卡片 */
+      .w { stroke: #475569; stroke-width: 1.8; fill: none }    /* 連線 */
+    </style>
+  </defs>
+  <rect width="1300" height="815" rx="12" fill="#fff"/>
+
+  <!-- 使用者端 -->
+  <rect x="340" y="25" width="620" height="68" rx="10" fill="#f1f5f9" stroke="#94a3b8"/>
+  <text x="650" y="54" class="n">使用者瀏覽器（電腦／手機）</text>
+  <text x="650" y="76" class="s">即時畫面 · 事件紀錄 · 人員 · 設定</text>
+
+  <!-- 伺服器 -->
+  <rect x="340" y="150" width="620" height="645" rx="14" fill="#f8fafc" stroke="#334155" stroke-width="2"/>
+  <text x="360" y="180" class="h">伺服器</text>
+  <text x="940" y="180" class="s" style="text-anchor:end">Docker Compose · Python 3.11 · CPU</text>
+
+  <!-- 介面層 -->
+  <rect x="360" y="195" width="580" height="110" rx="10" fill="#dbeafe"/>
+  <text x="376" y="218" class="l" fill="#1e40af">介面層　api/、frontend/</text>
+  <g stroke="#60a5fa">
+    <rect x="376" y="230" width="172" height="62" rx="8" class="c"/>
+    <rect x="564" y="230" width="172" height="62" rx="8" class="c"/>
+    <rect x="752" y="230" width="172" height="62" rx="8" class="c"/>
+  </g>
+  <text x="462" y="256" class="n">網頁前端</text><text x="462" y="277" class="s">React（編譯後的靜態檔）</text>
+  <text x="650" y="256" class="n">後端 API</text><text x="650" y="277" class="s">FastAPI · 標註畫面串流</text>
+  <text x="838" y="256" class="n">登入驗證</text><text x="838" y="277" class="s">單一密碼 · 失敗鎖定</text>
+
+  <!-- 分析層 -->
+  <rect x="360" y="335" width="580" height="290" rx="10" fill="#dcfce7"/>
+  <text x="376" y="358" class="l" fill="#166534">分析層　vision/</text>
+  <g stroke="#4ade80">
+    <rect x="376" y="370" width="172" height="72" rx="8" class="c"/>
+    <rect x="564" y="370" width="172" height="72" rx="8" class="c"/>
+    <rect x="752" y="370" width="172" height="72" rx="8" class="c"/>
+    <rect x="376" y="454" width="172" height="72" rx="8" class="c"/>
+    <rect x="564" y="454" width="172" height="72" rx="8" class="c"/>
+    <rect x="752" y="454" width="172" height="72" rx="8" class="c"/>
+    <rect x="376" y="538" width="172" height="72" rx="8" class="c"/>
+    <rect x="564" y="538" width="172" height="72" rx="8" class="c"/>
+    <rect x="752" y="538" width="172" height="72" rx="8" class="c"/>
+  </g>
+  <text x="462" y="401" class="n">影像來源</text><text x="462" y="422" class="s">Pi 串流／webcam／影片</text>
+  <text x="650" y="401" class="n">偵測與追蹤</text><text x="650" y="422" class="s">YOLO26-pose · ByteTrack</text>
+  <text x="838" y="401" class="n">多模態判斷</text><text x="838" y="422" class="s">白名單行為分類</text>
+  <text x="462" y="485" class="n">人臉歸人</text><text x="462" y="506" class="s">YuNet · SFace</text>
+  <text x="650" y="485" class="n">行為規則與計時</text><text x="650" y="506" class="s">B0 · 分階段 · 冷卻</text>
+  <text x="838" y="485" class="n">警報通知</text><text x="838" y="506" class="s">單圖 · 相簿</text>
+  <text x="462" y="569" class="n">主分析迴圈</text><text x="462" y="590" class="s">pipeline.py 統籌各模組</text>
+  <text x="650" y="569" class="n">事件紀錄</text><text x="650" y="590" class="s">SQLAlchemy · 截圖</text>
+  <text x="838" y="569" class="n">進出與闖空門</text><text x="838" y="590" class="s">人數統計 · 刷卡比對</text>
+
+  <!-- 資料層 -->
+  <rect x="360" y="655" width="580" height="122" rx="10" fill="#fef3c7"/>
+  <text x="376" y="678" class="l" fill="#92400e">資料層　data/、config.yaml</text>
+  <g stroke="#f59e0b" class="c">
+    <path d="M376 700v56c0 5 38 9 86 9s86-4 86-9v-56"/><ellipse cx="462" cy="700" rx="86" ry="9"/>
+    <rect x="564" y="691" width="172" height="74" rx="8"/>
+    <rect x="752" y="691" width="172" height="74" rx="8"/>
+  </g>
+  <text x="462" y="731" class="n">SQLite</text><text x="462" y="752" class="s">事件 · 進出 · 人臉特徵</text>
+  <text x="650" y="724" class="n">影像檔案</text><text x="650" y="745" class="s">事件截圖 · 臉部照片</text>
+  <text x="838" y="724" class="n">設定檔</text><text x="838" y="745" class="s">門檻 · 入口區 · 影像來源</text>
+
+  <!-- 樹莓派 -->
+  <rect x="25" y="310" width="195" height="192" rx="14" fill="#fce7f3" stroke="#be185d" stroke-width="2"/>
+  <text x="41" y="340" class="h">樹莓派 3B</text>
+  <g stroke="#f472b6">
+    <rect x="41" y="354" width="163" height="60" rx="8" class="c"/>
+    <rect x="41" y="426" width="163" height="60" rx="8" class="c"/>
+  </g>
+  <text x="122" y="380" class="n">串流服務</text><text x="122" y="400" class="s">stream.py · systemd</text>
+  <text x="122" y="452" class="n">CSI 鏡頭</text><text x="122" y="472" class="s">ov5647 · rpicam-vid</text>
+
+  <!-- 外部服務 -->
+  <g fill="#ede9fe" stroke="#7c3aed" stroke-width="1.5">
+    <rect x="1085" y="370" width="190" height="72" rx="10"/>
+    <rect x="1085" y="454" width="190" height="72" rx="10"/>
+    <rect x="1085" y="538" width="190" height="72" rx="10" stroke-dasharray="6 4"/>
+  </g>
+  <text x="1085" y="352" class="h">外部服務</text>
+  <text x="1180" y="401" class="n">多模態模型</text><text x="1180" y="422" class="s">實驗室自架</text>
+  <text x="1180" y="485" class="n">Telegram 群組</text><text x="1180" y="506" class="s">Bot API</text>
+  <text x="1180" y="569" class="n">門禁系統（選配）</text><text x="1180" y="590" class="s">刷卡紀錄，唯讀</text>
+
+  <!-- 連線 -->
+  <g class="w" marker-end="url(#a)">
+    <path d="M650 93V193" marker-start="url(#a)"/>
+    <path d="M650 305V333" marker-start="url(#a)"/>
+    <path d="M650 625V653" marker-start="url(#a)"/>
+    <path d="M204 390H374"/>
+    <path d="M924 406H1083" marker-start="url(#a)"/>
+    <path d="M924 490H1083"/>
+    <path d="M1085 574H926" stroke-dasharray="6 4"/>
+  </g>
+  <text x="664" y="127" class="e" style="text-anchor:start">HTTP（僅限 Tailscale 內網）</text>
+  <text x="280" y="381" class="e">MJPEG 串流</text>
+  <text x="1023" y="381" class="e">OpenAI 相容</text><text x="1023" y="397" class="e">API</text>
+  <text x="1023" y="481" class="e">警報＋截圖</text>
+  <text x="1023" y="565" class="e">HTTP API</text>
+
+  <!-- 圖例 -->
+  <g class="w" marker-end="url(#a)">
+    <path d="M30 735H75"/><path d="M30 762H75" stroke-dasharray="6 4"/>
+  </g>
+  <text x="86" y="739" class="e" style="text-anchor:start">資料流向</text>
+  <text x="86" y="766" class="e" style="text-anchor:start">選配連線</text>
+</svg>
