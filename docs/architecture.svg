@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1300 815" role="img" aria-labelledby="t d"
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1300 899" role="img" aria-labelledby="t d"
      font-family="'Noto Sans TC','Noto Sans CJK TC','PingFang TC','Microsoft JhengHei',sans-serif">
   <title id="t">617-wants-you-to-study 系統架構圖</title>
   <desc id="d">左側樹莓派提供鏡頭串流；中間伺服器分為介面層、分析層、資料層；上方是瀏覽器；右側是多模態模型、Telegram 與門禁系統。</desc>
@@ -16,7 +16,7 @@
       .w { stroke: #475569; stroke-width: 1.8; fill: none }    /* 連線 */
     </style>
   </defs>
-  <rect width="1300" height="815" rx="12" fill="#fff"/>
+  <rect width="1300" height="899" rx="12" fill="#fff"/>
 
   <!-- 使用者端 -->
   <rect x="340" y="25" width="620" height="68" rx="10" fill="#f1f5f9" stroke="#94a3b8"/>
@@ -24,7 +24,7 @@
   <text x="650" y="76" class="s">即時畫面 · 事件紀錄 · 人員 · 設定</text>
 
   <!-- 伺服器 -->
-  <rect x="340" y="150" width="620" height="645" rx="14" fill="#f8fafc" stroke="#334155" stroke-width="2"/>
+  <rect x="340" y="150" width="620" height="729" rx="14" fill="#f8fafc" stroke="#334155" stroke-width="2"/>
   <text x="360" y="180" class="h">伺服器</text>
   <text x="940" y="180" class="s" style="text-anchor:end">Docker Compose · Python 3.11 · CPU</text>
 
@@ -41,7 +41,7 @@
   <text x="838" y="256" class="n">登入驗證</text><text x="838" y="277" class="s">單一密碼 · 失敗鎖定</text>
 
   <!-- 分析層 -->
-  <rect x="360" y="335" width="580" height="290" rx="10" fill="#dcfce7"/>
+  <rect x="360" y="335" width="580" height="374" rx="10" fill="#dcfce7"/>
   <text x="376" y="358" class="l" fill="#166534">分析層　vision/</text>
   <g stroke="#4ade80">
     <rect x="376" y="370" width="172" height="72" rx="8" class="c"/>
@@ -53,6 +53,8 @@
     <rect x="376" y="538" width="172" height="72" rx="8" class="c"/>
     <rect x="564" y="538" width="172" height="72" rx="8" class="c"/>
     <rect x="752" y="538" width="172" height="72" rx="8" class="c"/>
+    <rect x="376" y="622" width="266" height="72" rx="8" class="c"/>
+    <rect x="658" y="622" width="266" height="72" rx="8" class="c"/>
   </g>
   <text x="462" y="401" class="n">影像來源</text><text x="462" y="422" class="s">Pi 串流／webcam／影片</text>
   <text x="650" y="401" class="n">偵測與追蹤</text><text x="650" y="422" class="s">YOLO26-pose · ByteTrack</text>
@@ -63,8 +65,11 @@
   <text x="462" y="569" class="n">主分析迴圈</text><text x="462" y="590" class="s">pipeline.py 統籌各模組</text>
   <text x="650" y="569" class="n">事件紀錄</text><text x="650" y="590" class="s">SQLAlchemy · 截圖</text>
   <text x="838" y="569" class="n">進出與闖空門</text><text x="838" y="590" class="s">人數統計 · 刷卡比對</text>
+  <text x="509" y="653" class="n">系統自檢</text><text x="509" y="674" class="s">來源 · 模型 · 門禁 · 磁碟，異常與恢復通知</text>
+  <text x="791" y="653" class="n">警報排程</text><text x="791" y="674" class="s">啟用時段 · 休息時段</text>
 
   <!-- 資料層 -->
+  <g transform="translate(0 84)">
   <rect x="360" y="655" width="580" height="122" rx="10" fill="#fef3c7"/>
   <text x="376" y="678" class="l" fill="#92400e">資料層　data/、config.yaml</text>
   <g stroke="#f59e0b" class="c">
@@ -75,6 +80,7 @@
   <text x="462" y="731" class="n">SQLite</text><text x="462" y="752" class="s">事件 · 進出 · 人臉特徵</text>
   <text x="650" y="724" class="n">影像檔案</text><text x="650" y="745" class="s">事件截圖 · 臉部照片</text>
   <text x="838" y="724" class="n">設定檔</text><text x="838" y="745" class="s">門檻 · 入口區 · 影像來源</text>
+  </g>
 
   <!-- 樹莓派 -->
   <rect x="25" y="310" width="195" height="192" rx="14" fill="#fce7f3" stroke="#be185d" stroke-width="2"/>
@@ -101,7 +107,7 @@
   <g class="w" marker-end="url(#a)">
     <path d="M650 93V193" marker-start="url(#a)"/>
     <path d="M650 305V333" marker-start="url(#a)"/>
-    <path d="M650 625V653" marker-start="url(#a)"/>
+    <path d="M650 709V737" marker-start="url(#a)"/>
     <path d="M204 390H374"/>
     <path d="M924 406H1083" marker-start="url(#a)"/>
     <path d="M924 490H1083"/>
@@ -115,8 +121,8 @@
 
   <!-- 圖例 -->
   <g class="w" marker-end="url(#a)">
-    <path d="M30 735H75"/><path d="M30 762H75" stroke-dasharray="6 4"/>
+    <path d="M30 819H75"/><path d="M30 846H75" stroke-dasharray="6 4"/>
   </g>
-  <text x="86" y="739" class="e" style="text-anchor:start">資料流向</text>
-  <text x="86" y="766" class="e" style="text-anchor:start">選配連線</text>
+  <text x="86" y="823" class="e" style="text-anchor:start">資料流向</text>
+  <text x="86" y="850" class="e" style="text-anchor:start">選配連線</text>
 </svg>

@@ -36,6 +36,8 @@ server/          伺服器端
     events/      SQLite 事件紀錄與截圖
     alerts/      Telegram 單圖與相簿通知
     door.py      門禁 API 用戶端（唯讀查詢刷卡紀錄）
+    health.py    系統自檢與異常／恢復通知
+    schedule.py  警報排程與休息時段
     pipeline.py  主分析迴圈
   api/           FastAPI 後端與登入驗證
   frontend/      網頁前端（MOLi monitor）
