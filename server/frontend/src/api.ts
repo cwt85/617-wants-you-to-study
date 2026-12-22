@@ -46,6 +46,7 @@ export interface LiveState {
   thresholds: Partial<Record<BehaviorCode, number>>;
   counts_today: { in: number; out: number; intrusions: number };
   occupancy: number; // 場域人數，跨日延續；漏算時可能是負數
+  pending_passages: number; // 待人工確認的開門紀錄
   zone_enabled: boolean;
   vlm_enabled: boolean;
   telegram_enabled: boolean;
@@ -94,6 +95,22 @@ export interface OccupancyCorrection {
   count: number;
   note: string | null;
   undone_at: string | null;
+}
+
+export interface Passage {
+  id: number;
+  opened_at: string;
+  closed_at: string;
+  auto_in: number; // 系統計數
+  auto_out: number;
+  count_in: number | null; // 人工確認
+  count_out: number | null;
+  reviewed_at: string | null;
+  reasons: ("nobody" | "mixed" | "no_swipe")[];
+  status: "pending" | "reviewed" | "auto" | "settled";
+  affects_occupancy: boolean;
+  events: { direction: "in" | "out"; person_no: number; person_name: string | null; unswiped: boolean }[];
+  photos: string[];
 }
 
 export interface FacePhoto {
@@ -196,6 +213,17 @@ export const api = {
     request<OccupancyCorrection>("/api/occupancy/corrections", postJson({ count, note: note?.trim() || null })),
   undoOccupancyCorrection: (id: number) =>
     request<OccupancyCorrection>(`/api/occupancy/corrections/${id}/undo`, { method: "POST" }),
+  passages: (limit: number, offset: number, pendingOnly: boolean) =>
+    request<Page<Passage> & { accuracy: { reviewed: number; correct: number } }>(
+      `/api/passages?limit=${limit}&offset=${offset}${pendingOnly ? "&pending_only=true" : ""}`,
+    ),
+  reviewPassage: (id: number, countIn: number, countOut: number) =>
+    request<Passage>(`/api/passages/${id}/review`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ count_in: countIn, count_out: countOut }),
+    }),
+  clearPassageReview: (id: number) => request<Passage>(`/api/passages/${id}/review`, { method: "DELETE" }),
   faces: () => request<{ enabled: boolean; items: FacePerson[] }>("/api/faces"),
   faceSamples: (personId: number) =>
     request<{ person_id: number; items: FaceSampleItem[] }>(`/api/faces/${personId}/samples`),

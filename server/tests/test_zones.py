@@ -122,8 +122,8 @@ def test_swipe_matches_entry(tmp_path):
     f.write_text("# 模擬刷卡\n1970-01-01T00:01:30+00:00\n", encoding="utf-8")  # timestamp 90
     d = IntrusionDetector(FileSwipeSource(f), window_before=60, window_after=15)
     d.add_entry(ZoneEvent("in", 1, 100.0))
-    d.add_entry(ZoneEvent("in", 2, 101.0))  # 跟在後面進來，同一張卡只能抵一次
-    result = d.check(120)
+    d.add_entry(ZoneEvent("in", 2, 115.0))  # 隔太久才進來，不算跟著刷卡的人
+    result = d.check(130)
     assert [e.number for e in result] == [2]
 
 
@@ -165,12 +165,12 @@ def test_door_api_swipe_source_and_held_open():
         def recent_unlock_status(self, seconds: int = 120):
             return self.unlocked, self.swipes
 
-    # 上鎖狀態、有 1 筆刷卡（t=95）→ 第 1 人合法，第 2 人尾隨未刷卡
+    # 上鎖狀態、有 1 筆刷卡（t=95）→ 第 1 人合法，第 2 人隔太久才進來，未刷卡
     src_locked = DoorApiSwipeSource(FakeDoorClient(False, [95.0]), cache_seconds=0)
     d = IntrusionDetector(src_locked, window_before=60, window_after=10)
     d.add_entry(ZoneEvent("in", 1, 100.0))
-    d.add_entry(ZoneEvent("in", 2, 102.0))
-    assert [e.number for e in d.check(115.0)] == [2]
+    d.add_entry(ZoneEvent("in", 2, 116.0))
+    assert [e.number for e in d.check(127.0)] == [2]
 
     # 常開免刷卡狀態（door_unlocked=True）、無刷卡紀錄 → 應放行不報闖空門
     src_open = DoorApiSwipeSource(FakeDoorClient(True, []), cache_seconds=0)
@@ -210,3 +210,15 @@ def test_tailgater_entering_first_does_not_steal_next_persons_swipe():
     d.add_entry(ZoneEvent("in", 2, 105.0))  # B t=103 刷卡後 t=105 進門
     intrusions = d.check(120.0)
     assert [e.number for e in intrusions] == [1]
+
+
+def test_followers_share_one_swipe_but_late_walk_in_does_not():
+    class OneSwipe(NoSwipeSource):
+        def swipes(self):
+            return [100.0]
+
+    d = IntrusionDetector(OneSwipe(), window_before=60, window_after=10)
+    for n, t in ((1, 103.0), (2, 105.0), (3, 108.0), (4, 140.0)):  # 4 號趁門沒關好才進來
+        d.add_entry(ZoneEvent("in", n, t))
+    assert d.check(114) == []
+    assert [e.number for t in (116, 119, 151) for e in d.check(t)] == [4]

@@ -188,6 +188,25 @@ def create_app(cfg: Config | None = None, pipeline: Pipeline | None = None, auto
             raise HTTPException(409, "只能復原最近一次修正")
         return item
 
+    # ---------- 開門紀錄 ----------
+    @app.get("/api/passages")
+    def passages(limit: int = Query(20, ge=1, le=200), offset: int = Query(0, ge=0), pending_only: bool = False):
+        total, items = store.list_passages(limit=limit, offset=offset, pending_only=pending_only)
+        return {"total": total, "items": items, "accuracy": store.passage_accuracy()}
+
+    @app.put("/api/passages/{passage_id}/review")
+    def review_passage(passage_id: int, body: PassageReviewBody):
+        return _found(pipeline.review_passage(passage_id, body.count_in, body.count_out))
+
+    @app.delete("/api/passages/{passage_id}/review")
+    def clear_passage_review(passage_id: int):
+        return _found(pipeline.review_passage(passage_id, None, None))
+
+    def _found(item: dict | None) -> dict:
+        if item is None:
+            raise HTTPException(404, "找不到這筆開門紀錄")
+        return item
+
     @app.get("/api/snapshots/{rel:path}")
     def get_snapshot(rel: str):
         path = store.snapshot_path(rel)
@@ -384,6 +403,11 @@ class OccupancyCorrectionBody(BaseModel):
     note: str | None = Field(None, max_length=200)
 
 
+class PassageReviewBody(BaseModel):
+    count_in: int = Field(ge=0, le=99)
+    count_out: int = Field(ge=0, le=99)
+
+
 def _is_finite_num(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
@@ -415,6 +439,9 @@ def _validate(patch: dict, merged: dict | None = None, old: dict | None = None) 
         for pt in entrance:
             if not (isinstance(pt, list) and len(pt) == 2 and all(_is_finite_num(v) and 0 <= v <= 1 for v in pt)):
                 raise HTTPException(400, "zones.entrance 每個點必須是 [x, y]，且介於 0~1")
+    days = zones_cfg.get("passage_photo_days")
+    if days is not None and (not isinstance(days, int) or isinstance(days, bool) or days < 0):
+        raise HTTPException(400, "zones.passage_photo_days 必須是非負整數或 null")
     analysis = _require_dict(patch, "analysis")
     for key in ("fps", "grace_seconds", "track_lost_seconds"):
         if key in analysis and (not _is_finite_num(analysis[key]) or analysis[key] <= 0):

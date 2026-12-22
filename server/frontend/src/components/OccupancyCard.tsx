@@ -62,6 +62,16 @@ export default function OccupancyCard({ state }: { state: LiveState }) {
         </div>
       </div>
 
+      {state.pending_passages > 0 && (
+        <a
+          href="#events/passages"
+          className="mt-2 flex items-center justify-between rounded-md bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 transition hover:bg-amber-100"
+        >
+          <span>{state.pending_passages} 筆開門紀錄待確認</span>
+          <span>去確認</span>
+        </a>
+      )}
+
       {editing && (
         <form onSubmit={submit} className="mt-3 space-y-2 rounded-lg border border-zinc-200 bg-zinc-50 p-2.5">
           <label className="flex items-center justify-between gap-2 text-xs text-zinc-600">

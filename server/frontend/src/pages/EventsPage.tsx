@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { api, formatDuration, formatTime, snapshotUrl, type BehaviorCode, who } from "../api";
 import { IconChevronLeft, IconChevronRight } from "../components/Icons";
 import Lightbox, { type LightboxItem } from "../components/Lightbox";
+import PassageList from "../components/PassageList";
 import { usePolling } from "../usePolling";
 
 const PAGE_SIZE = 20;
@@ -17,8 +18,10 @@ const NAMES: Record<BehaviorCode, string> = {
   B6: "用電腦打遊戲",
 };
 
-export default function EventsPage({ initialKind = "behavior" }: { initialKind?: "behavior" | "zone" }) {
-  const [kind, setKind] = useState<"behavior" | "zone">(initialKind);
+export type EventKind = "behavior" | "zone" | "passages";
+
+export default function EventsPage({ initialKind = "behavior" }: { initialKind?: EventKind }) {
+  const [kind, setKind] = useState<EventKind>(initialKind);
 
   useEffect(() => {
     setKind(initialKind);
@@ -47,10 +50,19 @@ export default function EventsPage({ initialKind = "behavior" }: { initialKind?:
           >
             進出紀錄
           </button>
+          <button
+            type="button"
+            onClick={() => setKind("passages")}
+            className={`flex-1 cursor-pointer rounded-md px-3.5 py-1.5 text-sm font-medium transition sm:flex-none ${
+              kind === "passages" ? "bg-white text-zinc-900 shadow-xs" : "text-zinc-600 hover:text-zinc-900"
+            }`}
+          >
+            開門紀錄
+          </button>
         </div>
       </div>
 
-      {kind === "behavior" ? <BehaviorEvents /> : <ZoneEvents />}
+      {kind === "behavior" ? <BehaviorEvents /> : kind === "zone" ? <ZoneEvents /> : <PassageList />}
     </div>
   );
 }

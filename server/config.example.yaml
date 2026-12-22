@@ -123,6 +123,7 @@ zones:
   intrusion_capture_seconds: 4     # 進場後持續收集幾秒候選截圖
   intrusion_min_gap_seconds: 1.0   # 抽 2 張清晰截圖時，兩張最少間隔幾秒
   intrusion_alert: false
+  passage_photo_days: 7            # 開門紀錄截圖保留天數（null 或 0 = 永久保留）
 
 alerts:
   telegram:

@@ -302,6 +302,11 @@ class SwipeSource(ABC):
     def swipes(self) -> list[float]:
         """所有刷卡時間（Unix timestamp）。"""
 
+    @property
+    def connected(self) -> bool:
+        """是否真的接上刷卡來源；沒接上時「沒有刷卡」不具意義。"""
+        return True
+
     def is_door_unlocked(self) -> bool:
         """門禁目前是否處於常開免刷卡狀態（True 時不判闖空門）。"""
         return False
@@ -317,6 +322,10 @@ class SwipeSource(ABC):
 
 
 class NoSwipeSource(SwipeSource):
+    @property
+    def connected(self) -> bool:
+        return False
+
     def swipes(self) -> list[float]:
         return []
 
@@ -370,6 +379,10 @@ class DoorApiSwipeSource(SwipeSource):
         self.last_ok_at: float | None = None
         self.last_error: str | None = None
         self.last_error_code: str | None = None
+
+    @property
+    def connected(self) -> bool:
+        return self.client.configured
 
     @property
     def coverage_seconds(self) -> float | None:
@@ -464,25 +477,30 @@ def create_swipe_source(
 
 @dataclass
 class IntrusionDetector:
-    """進場後等 window_after 秒，再檢查前後時間窗內有沒有刷卡。一次刷卡只抵銷一次進場。"""
+    """進場或離場後等 window_after 秒，再檢查前後時間窗內有沒有刷卡。
+
+    一次刷卡對應一次進出，以及 follow_seconds 秒內跟著一起走的人；刷卡之前就先走的人不算跟著。
+    """
 
     source: SwipeSource
     window_before: float = 60.0
     window_after: float = 15.0
     max_retry_seconds: float = 180.0
+    follow_seconds: float = 10.0
     _pending: list[ZoneEvent] = field(default_factory=list)
     _used_counts: Counter[float] = field(default_factory=Counter)
+    _matches: list[tuple[float, float]] = field(default_factory=list)  # (刷卡時間, 進出時間)
 
     @property
     def pending_entries(self) -> tuple[ZoneEvent, ...]:
-        """回傳目前等待刷卡判定的進場事件（唯讀）。"""
+        """回傳目前等待刷卡判定的進出事件（唯讀）。"""
         return tuple(self._pending)
 
     def add_entry(self, event: ZoneEvent) -> None:
         self._pending.append(event)
 
     def check(self, now: float) -> list[ZoneEvent]:
-        """回傳已經可以下結論、而且「沒有刷卡」的進場事件；門處於常開免刷卡時不判闖空門。"""
+        """回傳已經可以下結論、而且「沒有刷卡」的進出事件；門處於常開免刷卡時不判定。"""
         ready = [e for e in self._pending if now - e.timestamp >= self.window_after]
         if not ready:
             return []
@@ -498,7 +516,7 @@ class IntrusionDetector:
                     kept.append(e)
             self._pending = kept
             if dropped:
-                log.warning("刷卡來源持續異常，%d 筆進場紀錄已逾重試上限無法判定", dropped)
+                log.warning("刷卡來源持續異常，%d 筆進出紀錄已逾重試上限無法判定", dropped)
             return []
         self._pending = [e for e in self._pending if e not in ready]
         if getattr(self.source, "is_door_unlocked", lambda: False)():
@@ -516,7 +534,7 @@ class IntrusionDetector:
                 else:
                     verifiable.append(e)
             if skipped:
-                log.warning("門禁恢復後有 %d 筆待重試進場已超出 API 回溯窗口（%.0fs），略過判定以免誤報", skipped, coverage)
+                log.warning("門禁恢復後有 %d 筆待重試進出已超出 API 回溯窗口（%.0fs），略過判定以免誤報", skipped, coverage)
             ready = verifiable
             if not ready:
                 return []
@@ -525,6 +543,7 @@ class IntrusionDetector:
         expire_before = now - self.window_before - self.window_after - self.max_retry_seconds - 60.0
         for ts in [t for t in self._used_counts if t < expire_before]:
             del self._used_counts[ts]
+        self._matches = [m for m in self._matches if m[0] >= expire_before]
 
         # 用可用計數支援「多人同秒刷卡」（不再被 set 吞掉第二張卡）
         avail: Counter[float] = Counter(swipes)
@@ -535,16 +554,22 @@ class IntrusionDetector:
         ready.sort(key=lambda e: e.timestamp)
         matched: set[int] = set()
 
-        # 第一輪：優先配對「進場前刷卡」（最接近進場時間），避免未刷卡先入者搶走後方合法刷卡者的紀錄
+        # 第一輪：優先配對「進出前刷卡」（最接近進出時間），避免未刷卡先走者搶走後方合法刷卡者的紀錄
         for idx, e in enumerate(ready):
             pre = [s for s, cnt in avail.items() if cnt > 0 and e.timestamp - self.window_before <= s <= e.timestamp]
             if pre:
                 best = max(pre)
                 avail[best] -= 1
                 self._used_counts[best] += 1
+                self._matches.append((best, e.timestamp))
                 matched.add(idx)
 
-        # 第二輪：尚未配對者再檢查「進場後補刷」窗口（最接近進場時間）
+        # 第二輪：跟著刷卡的人一起走
+        for idx, e in enumerate(ready):
+            if any(s <= e.timestamp and abs(e.timestamp - t) <= self.follow_seconds for s, t in self._matches):
+                matched.add(idx)
+
+        # 第三輪：尚未配對者再檢查「進出後補刷」窗口（最接近進出時間）
         intrusions: list[ZoneEvent] = []
         for idx, e in enumerate(ready):
             if idx in matched:
@@ -554,6 +579,7 @@ class IntrusionDetector:
                 best = min(post)
                 avail[best] -= 1
                 self._used_counts[best] += 1
+                self._matches.append((best, e.timestamp))
             else:
                 e.intrusion = True
                 intrusions.append(e)

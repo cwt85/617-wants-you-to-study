@@ -44,6 +44,7 @@ from .track import DailyNumberer
 from .types import Box, Frame, Person, format_duration
 from .vlm import ACTIVITY_LABELS, EMPTY, WHITELIST_ACTIVITIES, VlmDescriber
 from .zones import DoorSensor, EntranceCounter, EntryFrameBuffer, IntrusionDetector, create_swipe_source
+from .zones.passages import Passage, PassageEvent, PassageRecorder
 
 log = logging.getLogger(__name__)
 
@@ -97,6 +98,7 @@ class Pipeline:
         self.gesture = GestureRecognizer(cfg.get("gesture"))
         self.counter = EntranceCounter(cfg.get("zones.entrance"))
         self.door_sensor = DoorSensor()
+        self.passages = PassageRecorder()
         # 重新啟動後接續今天的進出數；場域人數由資料庫計算，跨日也延續
         today = self.store.zone_counts(self._midnight())
         self.counter.count_in, self.counter.count_out = today["in"], today["out"]
@@ -191,6 +193,8 @@ class Pipeline:
         self.motion_threshold = float(self.cfg.get("analysis.motion_threshold", 0.008) or 0.008)
         self.vlm.update_config(self.cfg.get("vlm"))
         self.counter.set_polygon(self.cfg.get("zones.entrance") or [])
+        # 離場要等追蹤跟丟才會寫入，開門紀錄等得比它久一點
+        self.passages.settle_seconds = self.numberer.lost_seconds + EntranceCounter.EXIT_AFTER_OPEN + 3.0
         self.faces.update_config(self.cfg.get("faces"))
         self.gesture.update_config(self.cfg.get("gesture"))
         self.object_every_n = max(1, int(self.cfg.get("models.object_every_n", 2)))
@@ -240,11 +244,12 @@ class Pipeline:
             ret = self.cfg.get("retention") or {}
             snap_days = ret.get("snapshot_days")
             ev_days = ret.get("event_days")
-            if not snap_days and not ev_days:
+            photo_days = self.cfg.get("zones.passage_photo_days", 7)
+            if not snap_days and not ev_days and not photo_days:
                 self._last_cleanup_day = today
                 return
             try:
-                self.store.cleanup(snapshot_days=snap_days, event_days=ev_days)
+                self.store.cleanup(snapshot_days=snap_days, event_days=ev_days, passage_photo_days=photo_days)
                 self._last_cleanup_day = today
             except Exception:
                 log.exception("自動清理過期資料失敗")
@@ -273,6 +278,8 @@ class Pipeline:
             self._thread = None
         for ev in self.timer.end_all():
             self._handle_timer_event(ev, None, ev.episode.last_active)
+        for p in self.passages.flush():
+            self._save_passage(p)
 
     def restart(self) -> None:
         log.info("重新啟動分析")
@@ -667,21 +674,29 @@ class Pipeline:
         for g in gone:
             names.setdefault(g.number, self.faces.name_of(g.number)[::-1])
         door_open = self.counter.enabled and self.door_sensor.update(raw_image, people, self.counter.polygon, now)
+        passage_events: list[PassageEvent] = []
         for ze in self.counter.update(people, gone, size, now, door_open):
             name, face_id = names.get(ze.number, (None, None))
             row_id = self.store.add_zone_event(ts=ze.timestamp, person_no=ze.number, person_name=name,
                                                face_person_id=face_id, direction=ze.direction)
+            passage_events.append(PassageEvent(row_id, ze.direction, ze.timestamp))
             self._occupancy = self.store.occupancy()
             log.info("%s #%s，場域人數 %d", "進場" if ze.direction == "in" else "離場", ze.number, self._occupancy)
-            if ze.direction == "in":
-                ze.row_id = row_id  # type: ignore[attr-defined]
-                ze.person_name = name
+            ze.row_id = row_id  # type: ignore[attr-defined]
+            ze.person_name = name
+            # 沒接上刷卡來源時無從核對離場，只檢查進場
+            if ze.direction == "in" or self.intrusion.source.connected:
                 self.intrusion.add_entry(ze)
+            if ze.direction == "in":
                 p = by_number.get(ze.number)
                 self._entry_frames.start(row_id, ze.number, ze.timestamp, raw_image,
                                          box=p.xyxy if p else None, has_face=face_id is not None)
 
-        # 若待檢查的進場者在離場前才剛認出臉，補記姓名避免離場忘記追蹤後退回 #編號
+        if self.counter.enabled:
+            for done in self.passages.update(now, door_open, raw_image, passage_events):
+                self._save_passage(done)
+
+        # 若待檢查的人在離場前才剛認出臉，補記姓名避免離場忘記追蹤後退回 #編號
         for pending_ze in self.intrusion.pending_entries:
             _, cur_name = self.faces.name_of(pending_ze.number)
             if cur_name:
@@ -697,12 +712,20 @@ class Pipeline:
             if len(pair) >= 2:
                 self.store.save_snapshot(pair[1], ze.timestamp, f"intrusion_{ze.number}_2")
             if row_id is not None:
-                self.store.mark_intrusion(row_id, snapshot)
-            if self.cfg.get("zones.intrusion_alert") and pair:
+                self.store.mark_intrusion(row_id, snapshot, verified=self.intrusion.source.connected)
+            if self.cfg.get("zones.intrusion_alert") and pair and ze.direction == "in":
                 _, cur_name = self.faces.name_of(ze.number)
                 who_label = cur_name or ze.person_name or f"#{ze.number}"
                 self.notifier.send_photos(pair, f"{who_label} 進場，但沒有對應的刷卡紀錄")
         self._entry_frames.prune({pid for pid in pending_ids if pid is not None})
+
+    def _save_passage(self, p: Passage) -> None:
+        self.store.add_passage(
+            opened_at=p.opened_at, closed_at=p.closed_at or p.last_open,
+            events=[(e.row_id, e.direction) for e in p.events],
+            photos=[(s.timestamp, s.jpeg) for s in self.passages.pick_shots(p)],
+        )
+        log.info("開門 %.0f 秒，進 %d 出 %d", p.last_open - p.opened_at, p.count("in"), p.count("out"))
 
     # ---------- 畫面標註與發布 ----------
     def render(
@@ -875,6 +898,13 @@ class Pipeline:
             log.info("復原場域人數修正 %d，目前 %d", base_id, self._occupancy)
         return item
 
+    def review_passage(self, passage_id: int, count_in: int | None, count_out: int | None) -> dict | None:
+        item = self.store.review_passage(passage_id, count_in, count_out, ts=time.time())
+        if item is not None:
+            self._occupancy = self.store.occupancy()
+            log.info("確認開門紀錄 %d：進 %s 出 %s，場域人數 %d", passage_id, count_in, count_out, self._occupancy)
+        return item
+
     def _midnight(self) -> datetime:
         tz = ZoneInfo(self.cfg.get("timezone", "Asia/Taipei"))
         return datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -907,6 +937,7 @@ class Pipeline:
             "thresholds": self.thresholds,
             "counts_today": self.store.zone_counts(midnight),
             "occupancy": self.store.occupancy(),  # 場域人數，漏算時可能是負數
+            "pending_passages": self.store.pending_passages(),
             "zone_enabled": self.counter.enabled,
             "vlm_enabled": self.vlm.enabled,
             "telegram_enabled": self.notifier.enabled,

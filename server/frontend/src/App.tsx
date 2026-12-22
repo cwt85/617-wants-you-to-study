@@ -91,7 +91,7 @@ export default function App() {
 
       <main className="mx-auto max-w-7xl px-3 py-4 sm:px-5 sm:py-5">
         {route.tab === "live" && <LivePage />}
-        {route.tab === "events" && <EventsPage initialKind={route.sub === "zone" ? "zone" : "behavior"} />}
+        {route.tab === "events" && <EventsPage initialKind={route.sub === "zone" || route.sub === "passages" ? route.sub : "behavior"} />}
         {route.tab === "people" && <PeoplePage />}
         {route.tab === "settings" && <SettingsPage />}
       </main>

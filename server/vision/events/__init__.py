@@ -2,11 +2,13 @@
 
 - 資料庫存 UTC（SQLite 沒有時區型別，所以存「不帶時區的 UTC」），輸出給 API 時再標上時區。
 - 截圖存原圖（不打碼），檔案放 data/snapshots/，資料庫只存相對路徑。
-- 預設永久保留；若設定 retention.snapshot_days / event_days，由背景任務每日自動清理過期資料。
+- 開門紀錄的截圖放 data/snapshots/passages/，依 zones.passage_photo_days 刪除。
+- 其餘預設永久保留；若設定 retention.snapshot_days / event_days，由背景任務每日自動清理過期資料。
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from datetime import date, datetime, timedelta, timezone
@@ -14,7 +16,9 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from sqlalchemy import Boolean, DateTime, Float, Integer, String, create_engine, func, inspect, select, text, update
+from sqlalchemy import (
+    Boolean, DateTime, Float, Integer, String, Text, and_, create_engine, func, inspect, or_, select, text, update,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 log = logging.getLogger(__name__)
@@ -82,7 +86,9 @@ class ZoneEventRow(Base):
     person_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
     face_person_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     direction: Mapped[str] = mapped_column(String(3))  # in / out
+    passage_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)  # 所屬的開門紀錄
     intrusion: Mapped[bool] = mapped_column(Boolean, default=False)
+    swipe_verified: Mapped[bool] = mapped_column(Boolean, default=False)  # intrusion 是否由已接上的刷卡來源核對
     snapshot: Mapped[str | None] = mapped_column(String(255), nullable=True)
     false_positive: Mapped[bool] = mapped_column(Boolean, default=False)
     feedback_note: Mapped[str | None] = mapped_column(String(200), nullable=True)
@@ -102,8 +108,47 @@ class ZoneEventRow(Base):
         }
 
 
+class DoorPassage(Base):
+    """一次開門：系統算到的進出人數，以及人工確認的人數。
+
+    人工確認不改動進出事件，只把差額計入場域人數。
+    """
+
+    __tablename__ = "door_passages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    opened_at: Mapped[datetime] = mapped_column(DateTime)
+    closed_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    auto_in: Mapped[int] = mapped_column(Integer, default=0)
+    auto_out: Mapped[int] = mapped_column(Integer, default=0)
+    count_in: Mapped[int | None] = mapped_column(Integer, nullable=True)   # 人工確認；NULL = 尚未確認
+    count_out: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    photos: Mapped[str | None] = mapped_column(Text, nullable=True)        # 截圖相對路徑（JSON 陣列）
+
+    @property
+    def reviewed(self) -> bool:
+        return self.count_in is not None and self.count_out is not None
+
+    @property
+    def delta(self) -> int:
+        """人工確認與系統計數的淨人數差。"""
+        return (self.count_in - self.count_out) - (self.auto_in - self.auto_out) if self.reviewed else 0
+
+
+# 接上刷卡來源後確定沒有刷卡、也沒被標記誤報的進出
+_UNSWIPED = and_(ZoneEventRow.intrusion.is_(True), ZoneEventRow.swipe_verified.is_(True),
+                 ZoneEventRow.false_positive.is_(False))
+_NEEDS_REVIEW = and_(
+    DoorPassage.count_in.is_(None),
+    or_(and_(DoorPassage.auto_in == 0, DoorPassage.auto_out == 0),
+        and_(DoorPassage.auto_in > 0, DoorPassage.auto_out > 0),
+        select(ZoneEventRow.id).where(ZoneEventRow.passage_id == DoorPassage.id, _UNSWIPED).exists()),
+)
+
+
 class OccupancyBase(Base):
-    """場域人數的起算點：場域人數 = count + carry + 之後進場 − 之後離場。
+    """場域人數的起算點：場域人數 = count + carry + 之後進場 − 之後離場 + 之後開門紀錄的人工確認差額。
 
     第一筆是系統建立的起點，其餘是網頁上的手動修正。復原只標記 undone_at，紀錄不刪除。
     """
@@ -163,6 +208,8 @@ class EventStore:
                 ("face_person_id", "INTEGER"),
                 ("false_positive", "INTEGER NOT NULL DEFAULT 0"),
                 ("feedback_note", "VARCHAR(200)"),
+                ("passage_id", "INTEGER"),
+                ("swipe_verified", "INTEGER NOT NULL DEFAULT 0"),
             ],
         }
         insp = inspect(self.engine)
@@ -229,6 +276,7 @@ class EventStore:
         snapshot_days: int | None = None,
         event_days: int | None = None,
         now: datetime | None = None,
+        passage_photo_days: int | None = None,
     ) -> dict[str, int]:
         """依真實 UTC 時間清理過期截圖（含 _2.jpg 與日期目錄孤兒檔）與過期事件；不碰進行中事件與 data/faces/。"""
         ref = (now.astimezone(timezone.utc).replace(tzinfo=None) if now and now.tzinfo else now) or datetime.now(
@@ -237,6 +285,7 @@ class EventStore:
         deleted_events = 0
         deleted_snapshots = 0
         snaps_to_unlink: list[str] = []
+        passage_photos: list[str] = []
 
         # 資料庫更新在鎖內快速完成，實體檔刪除移到鎖外避免阻塞分析執行緒寫入
         with self._lock, self._session() as s:
@@ -262,6 +311,20 @@ class EventStore:
                         snaps_to_unlink.append(row.snapshot)
                     s.delete(row)
                     deleted_events += 1
+                old_passages = s.scalars(select(DoorPassage).where(DoorPassage.closed_at < ev_cutoff)).all()
+                for base in s.scalars(select(OccupancyBase)):
+                    base.carry += sum(p.delta for p in old_passages if p.closed_at > base.at)
+                for row in old_passages:
+                    passage_photos += json.loads(row.photos or "[]")
+                    s.delete(row)
+                    deleted_events += 1
+
+            photo_days = min((int(d) for d in (passage_photo_days, snapshot_days) if d and d > 0), default=0)
+            if photo_days:
+                for row in s.scalars(select(DoorPassage).where(
+                        DoorPassage.photos.is_not(None), DoorPassage.closed_at < ref - timedelta(days=photo_days))):
+                    passage_photos += json.loads(row.photos)
+                    row.photos = None
 
             if snapshot_days and snapshot_days > 0:
                 snap_cutoff = ref - timedelta(days=int(snapshot_days))
@@ -289,6 +352,12 @@ class EventStore:
         # 鎖外刪除對應實體檔案與伴隨 _2.jpg
         for rel in dict.fromkeys(snaps_to_unlink):
             deleted_snapshots += self._unlink_snapshot(rel)
+        for rel in passage_photos:
+            path = self.snapshot_path(rel)
+            if path is not None:
+                path.unlink(missing_ok=True)
+                deleted_snapshots += 1
+                self._rmdir_if_empty(path.parent, self.snapshot_dir.resolve())
 
         # 掃尾：刪除 snapshot_dir 內早於 snap_cutoff 的 YYYY-MM-DD 目錄殘留孤兒檔
         if snapshot_days and snapshot_days > 0:
@@ -416,11 +485,12 @@ class EventStore:
             s.commit()
             return row.id
 
-    def mark_intrusion(self, zone_event_id: int, snapshot: str | None = None) -> None:
+    def mark_intrusion(self, zone_event_id: int, snapshot: str | None = None, *, verified: bool = False) -> None:
         with self._lock, self._session() as s:
             row = s.get(ZoneEventRow, zone_event_id)
             if row:
                 row.intrusion = True
+                row.swipe_verified = verified
                 if snapshot:
                     row.snapshot = snapshot
                 s.commit()
@@ -477,6 +547,111 @@ class EventStore:
         counts = {d: c for d, c in rows}
         return {"in": counts.get("in", 0), "out": counts.get("out", 0), "intrusions": intrusions}
 
+    # ---------- 開門紀錄 ----------
+    def add_passage(self, *, opened_at: float, closed_at: float, events: list[tuple[int, str]],
+                    photos: list[tuple[float, bytes]]) -> int:
+        """events = [(進出事件 id, in/out)]，photos = [(時間, JPEG)]。"""
+        paths = []
+        for i, (ts, jpg) in enumerate(photos, 1):
+            dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+            rel = Path("passages") / dt.strftime("%Y-%m-%d") / f"{dt.strftime('%H%M%S_%f')}_{i}.jpg"
+            path = self.snapshot_dir / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(jpg)
+            paths.append(rel.as_posix())
+        with self._lock, self._session() as s:
+            row = DoorPassage(
+                opened_at=_utc_naive(opened_at), closed_at=_utc_naive(closed_at),
+                auto_in=sum(d == "in" for _, d in events), auto_out=sum(d == "out" for _, d in events),
+                photos=json.dumps(paths) if paths else None,
+            )
+            s.add(row)
+            s.flush()
+            if events:
+                s.execute(update(ZoneEventRow).where(ZoneEventRow.id.in_([i for i, _ in events]))
+                          .values(passage_id=row.id))
+            s.commit()
+            return row.id
+
+    def _passage_dicts(self, s: Session, rows: list[DoorPassage]) -> list[dict]:
+        base = self._active_base(s)
+        people: dict[int, list[dict]] = {}
+        for z in s.scalars(select(ZoneEventRow).where(ZoneEventRow.passage_id.in_([r.id for r in rows]))
+                           .order_by(ZoneEventRow.at)):
+            people.setdefault(z.passage_id, []).append(
+                {"direction": z.direction, "person_no": z.person_no, "person_name": z.person_name,
+                 "unswiped": z.intrusion and z.swipe_verified and not z.false_positive})
+        out = []
+        for r in rows:
+            counted = base is None or r.closed_at > base.at  # 較早的紀錄已被後來的手動修正涵蓋
+            events = people.get(r.id, [])
+            reasons = []  # 需要人工確認的原因；空的代表直接採用系統計數
+            if not r.auto_in and not r.auto_out:
+                reasons.append("nobody")
+            if r.auto_in and r.auto_out:
+                reasons.append("mixed")
+            if any(e["unswiped"] for e in events):
+                reasons.append("no_swipe")
+            if r.reviewed:
+                status = "reviewed"
+            elif not reasons:
+                status = "auto"
+            else:
+                status = "pending" if counted else "settled"
+            out.append({
+                "id": r.id,
+                "opened_at": iso_utc(r.opened_at),
+                "closed_at": iso_utc(r.closed_at),
+                "auto_in": r.auto_in,
+                "auto_out": r.auto_out,
+                "count_in": r.count_in,
+                "count_out": r.count_out,
+                "reviewed_at": iso_utc(r.reviewed_at),
+                "reasons": reasons,
+                "status": status,
+                "affects_occupancy": counted,
+                "events": events,
+                "photos": json.loads(r.photos or "[]"),
+            })
+        return out
+
+    def _pending_filter(self, s: Session):
+        base = self._active_base(s)
+        return _NEEDS_REVIEW if base is None else and_(_NEEDS_REVIEW, DoorPassage.closed_at > base.at)
+
+    def pending_passages(self) -> int:
+        with self._session() as s:
+            return s.scalar(select(func.count()).select_from(DoorPassage).where(self._pending_filter(s))) or 0
+
+    def list_passages(self, *, limit: int = 50, offset: int = 0, pending_only: bool = False) -> tuple[int, list[dict]]:
+        with self._session() as s:
+            q = select(DoorPassage)
+            if pending_only:
+                q = q.where(self._pending_filter(s))
+            total = s.scalar(select(func.count()).select_from(q.subquery())) or 0
+            rows = list(s.scalars(q.order_by(DoorPassage.opened_at.desc()).limit(limit).offset(offset)))
+            return total, self._passage_dicts(s, rows)
+
+    def passage_accuracy(self) -> dict:
+        """人工核對過的紀錄裡，系統計數與人工確認完全相同的筆數。"""
+        correct = and_(DoorPassage.count_in == DoorPassage.auto_in, DoorPassage.count_out == DoorPassage.auto_out)
+        with self._session() as s:
+            reviewed, matched = s.execute(
+                select(func.count(), func.count().filter(correct)).select_from(DoorPassage)
+                .where(DoorPassage.count_in.is_not(None))).one()
+        return {"reviewed": reviewed, "correct": matched}
+
+    def review_passage(self, passage_id: int, count_in: int | None, count_out: int | None, *, ts: float) -> dict | None:
+        """人工確認一次開門的進出人數；兩者皆為 None 時取消確認。"""
+        with self._lock, self._session() as s:
+            row = s.get(DoorPassage, passage_id)
+            if row is None:
+                return None
+            row.count_in, row.count_out = count_in, count_out
+            row.reviewed_at = _utc_naive(ts) if row.reviewed else None
+            s.commit()
+            return self._passage_dicts(s, [row])[0]
+
     # ---------- 場域人數 ----------
     def init_occupancy(self, since: datetime) -> None:
         """第一次使用時建立起算點：從 since 起累計。已有起算點就不動。"""
@@ -498,7 +673,10 @@ class EventStore:
             q = q.where(ZoneEventRow.at > base.at)
         counts = {d: c for d, c in s.execute(q).all()}
         start = base.count + base.carry if base is not None else 0
-        return start + counts.get("in", 0) - counts.get("out", 0)
+        reviewed = select(DoorPassage).where(DoorPassage.count_in.is_not(None))
+        if base is not None:
+            reviewed = reviewed.where(DoorPassage.closed_at > base.at)
+        return start + counts.get("in", 0) - counts.get("out", 0) + sum(p.delta for p in s.scalars(reviewed))
 
     def occupancy(self) -> int:
         """場域人數，跨日與重新啟動都延續；漏算時可能是負數。"""
