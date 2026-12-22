@@ -1,11 +1,12 @@
 """多模態模型描述（規格 2.2）。
 
-流程：有人的時候每 interval_seconds 秒挑一張畫面 → 畫上每個人的框與 #編號 → base64 JPEG
+流程：有人的時候每 interval_seconds 秒挑一張畫面 → 畫上每個框與 #編號，並附上各框的放大圖 → base64 JPEG
 送到 OpenAI 相容的 /v1/chat/completions → 模型回 JSON：
-    {"#3": {"activity": "phone", "detail": "靠在椅背上用手機看影片"}}
+    {"#3": {"seen": "坐在椅子上的人拿著手機", "person": "yes", "doing": "滑手機", "slacking": "yes"}}
 
-白名單類別（WHITELIST_ACTIVITIES）視為正常（用電腦／讀書、走動整理、看不清楚），
-其餘類別視為沒在讀書（B0），並把送出當時的畫面保留在 VlmResult.image 作為證據截圖。
+doing 是自由描述，直接填進警報文字「叫某人不要再＿＿」；要不要計時只看 person 與 slacking。
+框裡沒有人（EMPTY）或看不出來時不計時，連續兩次判定在摸魚才算確認。
+送出當時的畫面保留在 VlmResult.image 作為證據截圖。
 """
 
 from __future__ import annotations
@@ -28,51 +29,63 @@ log = logging.getLogger(__name__)
 # 實驗室的 API 會擋掉 Python 函式庫預設的 User-Agent
 USER_AGENT = "moli-vision/1.0"
 
-# 模型可以回的行為類別
-ACTIVITIES = {
-    "working": "坐直面向桌面或前方（用電腦、看書、寫字；即使螢幕或書本在畫面邊緣外，只要坐直且沒在滑手機或仰躺就填 working）",
-    "walking": "走動、剛進門穿脫鞋、站著整理物品或準備離開",
-    "phone": "滑手機或低頭看手機",
-    "sleeping": "趴在桌上睡覺",
-    "lying": "往後仰躺、斜躺、頭靠在椅背上休息、癱在椅子上或躺臥",
-    "gamepad": "拿著遊戲搖桿玩遊戲",
-    "computer_game": "用電腦打遊戲",
-    "idle_at_computer": "坐著發呆、放空、沒在讀書或用電腦（若往後仰躺請填 lying，低頭看手機填 phone，趴桌填 sleeping）",
-    "talking": "明顯轉頭與旁人聊天交談",
-    "other": "畫面太暗、被遮擋或看不清楚在做什麼",
-}
+EMPTY = "empty"  # 框裡沒有人（空椅子、衣物、雜物）
 
-# 白名單：這些類別視為正常，不觸發「沒在讀書（B0）」警報
-WHITELIST_ACTIVITIES = frozenset({"working", "studying", "walking", "other"})
+# 不計入「沒在讀書（B0）」的判定結果
+WHITELIST_ACTIVITIES = frozenset({"working", "studying", "walking", "other", EMPTY})
 
-# 動作中文短稱（給畫面與警報簡短動作詞用，不含標點）
+# 判定結果的中文短稱（給畫面用；警報優先用模型的描述）
 ACTIVITY_LABELS = {
-    "working": "讀書用電腦",
-    "studying": "讀書用電腦",
-    "walking": "走動",
+    "working": "正常",
+    "studying": "正常",
+    "walking": "正常",
     "phone": "滑手機",
-    "sleeping": "趴睡",
+    "sleeping": "睡覺",
     "lying": "躺著",
     "gamepad": "拿搖桿",
     "computer_game": "打遊戲",
     "idle_at_computer": "發呆",
     "talking": "聊天",
+    "slacking": "摸魚",
     "other": "看不清",
+    EMPTY: "無人",
 }
 
-PROMPT = (
-    "這是實驗室高處往下拍的監視畫面，每個人都被框起來並標上 #編號。"
-    "注意：桌面、電腦或書本可能落在畫面邊緣外而拍不到。"
-    "請判斷每個編號的人是否在做明確的摸魚行為，只能選以下類別之一：\n"
-    + "\n".join(f"- {k}：{v}" for k, v in ACTIVITIES.items())
-    + "\n\n規則：\n"
-    "1. 正常行為：坐直面向桌面或前方（用電腦、看書、寫字），且沒在滑手機、趴睡、仰躺、打遊戲、發呆放空或轉頭聊天，即使電腦與書本在畫面邊緣外也填 working；剛進門、走動或整理物品填 walking。\n"
-    "2. 無法辨識：畫面昏暗、只有雜物或看不清楚動作，一律填 other，不要猜測。\n"
-    "3. 明確摸魚：往後仰躺／斜躺／頭靠椅背填 lying；低頭看手機或拿手機填 phone；趴桌睡覺填 sleeping；拿搖桿填 gamepad；用電腦打遊戲填 computer_game；明顯坐著發呆放空填 idle_at_computer；轉頭聊天填 talking。\n"
-    "4. detail 限 2～6 字簡短動作詞並貼合實際姿勢（如：躺著、斜躺、滑手機、趴睡、打遊戲、發呆、聊天、看電腦、走動），不要寫完整句子，不可有任何逗號或句號。\n"
-    "5. 只回傳 JSON，不要其他文字，格式："
-    '{"#編號": {"activity": "類別", "detail": "簡短動作詞"}}'
+# 從自由描述對應到 B1～B6 選配規則使用的類別，依序比對；都不符合就是 slacking
+_KEYWORDS = (
+    ("phone", ("手機",)),
+    ("sleeping", ("睡",)),
+    ("lying", ("躺", "癱")),
+    ("gamepad", ("搖桿", "手把")),
+    ("computer_game", ("遊戲",)),
+    ("talking", ("聊天", "閒聊")),
+    ("idle_at_computer", ("發呆", "放空", "休息")),
 )
+
+# 模型偶爾會夾雜簡體字，描述中常見的字直接換回繁體
+_TO_TRADITIONAL = str.maketrans(
+    "电脑机戏书写闲边开门关进离动东带头发乱谈话说读听饭饮线观视频阅笔记键盘标无软体检与对间过这个们转换裤帮双脸腾懒讨论张镜纸绘画图长墙剧寻着处弯撑举将",
+    "電腦機戲書寫閒邊開門關進離動東帶頭發亂談話說讀聽飯飲線觀視頻閱筆記鍵盤標無軟體檢與對間過這個們轉換褲幫雙臉騰懶討論張鏡紙繪畫圖長牆劇尋著處彎撐舉將",
+)
+
+PROMPT = """這是實驗室高處往下拍的監視畫面。黃框和 #編號 是程式自動標的，可能標錯：框裡不一定有人，也可能只是空椅子、衣服、背包或雜物。
+第一張是完整畫面，後面依序是{crops}框內的放大圖。人可能只露出一部分身體，頭、桌面或電腦可能在畫面外。
+
+對每個 #編號 依序回答：
+1. seen：框裡實際看到什麼，20 字以內。先找頭髮、臉、手、手臂、腿，或穿在身上的衣服；都沒有才寫看到的物品。
+2. person：yes（有人）、no（只有椅子、衣物或雜物）、unsure（看不清楚）。
+3. slacking：這個人是不是沒在做事。
+   - yes：滑手機、睡覺、躺著或癱在椅子上、坐著休息、發呆、打遊戲、閒聊。
+   - no：讀書、寫字、用電腦、討論、走動、開門、穿鞋、整理東西。
+   - unsure：只看到背影或局部，看不出在做什麼。
+   person 不是 yes 時一律填 no。
+4. doing：這個人正在做什麼，2～8 個字的動詞片語，依看到的內容自由描述，不要猜，不要標點。
+   slacking 為 yes 時，這段文字會直接接在提醒訊息後面：「叫小明不要再＿＿」，填進去要通順，例如「滑手機」「坐著休息」「趴在桌上睡覺」「癱在椅子上」。
+   person 為 no 時填「無人」，unsure 時填「看不清」。
+
+看不到頭時，不能只因為身體往後靠就說在躺或睡覺。
+全部用臺灣繁體中文。只回傳 JSON，不要其他文字，格式：
+{{"#編號": {{"seen": "...", "person": "yes", "slacking": "no", "doing": "..."}}}}"""
 
 
 @dataclass
@@ -81,6 +94,11 @@ class VlmResult:
     detail: str
     timestamp: float
     image: np.ndarray | None = None  # 送給模型當下的畫面（作為證據截圖）
+    confirmed: bool = True           # 摸魚需連續兩次判定才算確認
+
+    @property
+    def slacking(self) -> bool:
+        return self.activity not in WHITELIST_ACTIVITIES
 
 
 def annotate(image: np.ndarray, people: list[Person], max_size: int = 960) -> np.ndarray:
@@ -116,11 +134,40 @@ def annotate(image: np.ndarray, people: list[Person], max_size: int = 960) -> np
     return out
 
 
+def crop_person(image: np.ndarray, box: tuple[float, float, float, float], size: int = 640) -> np.ndarray | None:
+    """裁出框內與周圍一點範圍並放大，讓模型看清楚框裡是不是真的有人。"""
+    h, w = image.shape[:2]
+    x1, y1, x2, y2 = box
+    px, py = (x2 - x1) * 0.25, (y2 - y1) * 0.15
+    crop = image[int(max(0, y1 - py)):int(min(h, y2 + py)), int(max(0, x1 - px)):int(min(w, x2 + px))]
+    if crop.size == 0:
+        return None
+    scale = size / max(crop.shape[:2])
+    return cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA)
+
+
+def _classify(value: dict) -> tuple[str, str]:
+    """把模型的一筆回答轉成 (判定結果, 描述)。"""
+    person = str(value.get("person", "")).strip().lower()
+    slacking = str(value.get("slacking", "")).strip().lower()
+    doing = str(value.get("doing", "")).strip().translate(_TO_TRADITIONAL)
+    if person == "no":
+        return EMPTY, "無人"
+    if person != "yes" or slacking not in ("yes", "no"):
+        return "other", doing or "看不清"
+    if slacking == "no":
+        return "working", doing
+    for activity, words in _KEYWORDS:
+        if any(word in doing for word in words):
+            return activity, doing
+    return "slacking", doing
+
+
 _KEY_NUM_RE = re.compile(r"^#?\s*(\d+)$")
 
 
 def parse_response(text: str) -> dict[int, tuple[str, str]]:
-    """把模型的回覆解析成 {編號: (activity, detail)}，容忍 ```json 包裝與多餘文字，且不把 "#1, #2" 誤拼成 #12。"""
+    """把模型的回覆解析成 {編號: (判定結果, 描述)}，容忍 ```json 包裝與多餘文字，且不把 "#1, #2" 誤拼成 #12。"""
     cleaned = re.sub(r"```(?:json)?", "", text or "", flags=re.I).strip()
     decoder = json.JSONDecoder()
     data = None
@@ -139,12 +186,7 @@ def parse_response(text: str) -> dict[int, tuple[str, str]]:
         km = _KEY_NUM_RE.match(str(key).strip())
         if not km or not isinstance(value, dict):
             continue
-        activity = str(value.get("activity", "other")).strip().lower()
-        if activity == "studying":
-            activity = "working"
-        if activity not in ACTIVITIES:
-            activity = "other"
-        out[int(km.group(1))] = (activity, str(value.get("detail", "")).strip())
+        out[int(km.group(1))] = _classify(value)
     return out
 
 
@@ -182,17 +224,25 @@ class VlmDescriber:
             return False  # 上一次還沒回來 → 跳過這一輪
         self._last_submit = now
         max_size = int(self.cfg.get("max_image_size", 960) or 0)
-        annotated = annotate(image, people, max_size=max_size)
+        images = [annotate(image, people, max_size=max_size)]
+        cropped = []
+        for p in people:
+            crop = crop_person(image, p.xyxy)
+            if crop is not None:
+                images.append(crop)
+                cropped.append(f"#{p.number}")
+        prompt = PROMPT.format(crops="、".join(cropped) or "各編號")
         evidence = image.copy()
         submitted = {p.number for p in people if p.number is not None}
         threading.Thread(
-            target=self._run, args=(annotated, evidence, now, submitted), daemon=True, name="vlm"
+            target=self._run, args=(images, evidence, now, submitted, prompt), daemon=True, name="vlm"
         ).start()
         return True
 
-    def _run(self, annotated: np.ndarray, evidence: np.ndarray, ts: float, submitted: set[int] | None = None) -> None:
+    def _run(self, images: list[np.ndarray], evidence: np.ndarray, ts: float, submitted: set[int] | None = None,
+             prompt: str = "") -> None:
         try:
-            parsed = self._request(annotated)
+            parsed = self._request(images, prompt)
             self.consecutive_failures = 0
             self.last_error = None
             self.last_error_code = None
@@ -207,7 +257,12 @@ class VlmDescriber:
                         continue  # 忽略模型幻覺出的不存在編號
                     if ts < self._invalidated_at.get(num, float("-inf")):
                         continue  # 送出時間早於姿勢撤銷時間 → 忽略過時回覆；同幀急件重判（ts == invalidated_at）應生效
-                    self._results[num] = VlmResult(activity, detail, ts, image=evidence)
+                    prev = self._results.get(num)
+                    res = VlmResult(activity, detail, ts, image=evidence)
+                    if res.slacking:
+                        ttl = float(self.cfg.get("result_ttl_seconds", 30))
+                        res.confirmed = prev is not None and prev.slacking and ts - prev.timestamp <= ttl
+                    self._results[num] = res
             log.info("多模態結果：%s", parsed)
         except Exception as exc:  # 網路錯誤、模型掛掉都不能讓分析停下來
             self.consecutive_failures += 1
@@ -217,12 +272,15 @@ class VlmDescriber:
         finally:
             self._busy.release()
 
-    def _request(self, image: np.ndarray) -> dict[int, tuple[str, str]]:
+    def _request(self, images: list[np.ndarray], prompt: str) -> dict[int, tuple[str, str]]:
         quality = int(self.cfg.get("jpeg_quality", 80))
-        ok, jpg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, max(30, min(95, quality))])
-        if not ok:
-            return {}
-        b64 = base64.b64encode(jpg.tobytes()).decode()
+        content: list[dict] = [{"type": "text", "text": prompt}]
+        for image in images:
+            ok, jpg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, max(30, min(95, quality))])
+            if not ok:
+                return {}
+            b64 = base64.b64encode(jpg.tobytes()).decode()
+            content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
         headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -230,21 +288,12 @@ class VlmDescriber:
             "model": self.cfg["model"],
             "temperature": 0.1,
             "chat_template_kwargs": {"enable_thinking": bool(self.cfg.get("enable_thinking", False))},
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": PROMPT},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                    ],
-                }
-            ],
+            "messages": [{"role": "user", "content": content}],
         }
         url = self.cfg["base_url"].rstrip("/") + "/chat/completions"
         resp = requests.post(url, json=body, headers=headers, timeout=self.cfg.get("timeout_seconds", 60))
         resp.raise_for_status()
-        content = resp.json()["choices"][0]["message"]["content"]
-        return parse_response(content or "")
+        return parse_response(resp.json()["choices"][0]["message"]["content"] or "")
 
     def get(self, number: int, now: float) -> VlmResult | None:
         """取某人最近一次的結果；超過 result_ttl_seconds 視為過期。"""

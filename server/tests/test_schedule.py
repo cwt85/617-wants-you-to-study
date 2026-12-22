@@ -53,7 +53,7 @@ def test_schedule_validation():
 
 
 def test_pipeline_break_pauses_slacking_but_keeps_zones(tmp_path):
-    """進入休息時段時自動收尾摸魚事件且不再打 VLM，但入口區進場計數仍照常工作。"""
+    """進入休息時段時自動收尾摸魚事件且不再打 VLM，但進場計數仍照常工作。"""
     cfg = Config(tmp_path / "cfg.yaml")
     cfg.update({
         "vlm": {"enabled": True, "interval_seconds": 8},
@@ -70,7 +70,7 @@ def test_pipeline_break_pauses_slacking_but_keeps_zones(tmp_path):
         },
     })
     store = EventStore(tmp_path / "data")
-    boxes = [(50.0, 100.0, 110.0, 300.0)]  # 先在入口區
+    boxes = [(50.0, 100.0, 110.0, 300.0)]  # 開門時在門邊出現
 
     class FakeDet:
         def detect_people(self, frame):
@@ -83,6 +83,7 @@ def test_pipeline_break_pauses_slacking_but_keeps_zones(tmp_path):
             pass
 
     pipe = Pipeline(cfg, store, detector=FakeDet())
+    pipe.door_sensor.update = lambda *a: True  # type: ignore[method-assign]
     vlm_calls = 0
 
     def fake_submit(*args, **kwargs):
@@ -99,7 +100,7 @@ def test_pipeline_break_pauses_slacking_but_keeps_zones(tmp_path):
     pipe.process(Frame(image=img, timestamp=t_work))
     assert vlm_calls == 1 and pipe.state()["monitoring_active"] is True
 
-    # 12:00 進入休息時段：不再打 VLM，但從入口區走進室內仍要計數進場 (+1)
+    # 12:00 進入休息時段：不再打 VLM，但從門邊走進室內仍要計數進場 (+1)
     t_break = ts_at(2026, 12, 14, 12, 0)
     boxes[0] = (300.0, 100.0, 360.0, 300.0)
     pipe.process(Frame(image=img, timestamp=t_break))

@@ -1,6 +1,7 @@
 // 設定頁：修改後寫回 config.yaml 並立即套用
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, type AppConfig } from "../api";
+import TelegramGroups from "../components/TelegramGroups";
 import { IconCheck, IconChevronRight, IconRefresh, IconTrash, IconUndo } from "../components/Icons";
 
 function Section({ title, subtitle, children }: { title: string; subtitle?: string; children: ReactNode }) {
@@ -225,11 +226,12 @@ export default function SettingsPage() {
           <div className="border-t border-zinc-100 pt-2">
             <SwitchRow
               label="啟用 Telegram 通知"
-              hint="Token 與 Chat ID 設在伺服器 .env"
+              hint="Token 設在伺服器 .env"
               value={!!cfg.alerts?.telegram?.enabled}
               onChange={(v) => set(["alerts", "telegram", "enabled"], v)}
             />
           </div>
+          <TelegramGroups />
         </Section>
 
         <Section title="排程與休息時段" subtitle="只在指定時段啟用摸魚警報與多模態，進出與未刷卡維持 24 小時">
@@ -420,7 +422,7 @@ export default function SettingsPage() {
         </Section>
       </div>
 
-      <Section title="入口區" subtitle="在畫面上依序點出多邊形頂點，用於進出計數與未刷卡偵測">
+      <Section title="入口區" subtitle="框住開門時門板會出現的那面牆，門開著時在旁邊出現算進場、消失算離場">
         <ZoneEditor points={cfg.zones?.entrance ?? []} onChange={(pts) => set(["zones", "entrance"], pts)} />
         <div className="grid gap-3 border-t border-zinc-100 pt-3 sm:grid-cols-2">
           <label className="block space-y-1 text-sm">

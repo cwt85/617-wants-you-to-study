@@ -239,6 +239,9 @@ Pi 的 IP 只寫在 `config.yaml`，不要寫進任何會 commit 的檔案。
        enabled: true
    ```
 
+7. **配對人員**：在群組輸入 `/bind`，點自己的名字，之後警報會直接 tag 本人；`/unbind` 解除。也可以在網頁「人員」頁填 `@帳號`。
+8. **加入其他群組**：把 bot 加進群組，到網頁設定頁啟用；新群組預設只收文字，可另外打開「附照片」。
+
 注意：
 - token 等同 bot 的密碼，只能放在 `.env`（已被 `.gitignore` 擋掉），不要貼到群組、程式碼或截圖裡。外洩的話到 BotFather 用 `/revoke` 換一組新的。
 - `.env` 只在伺服器啟動時讀取一次，改了 token 或 chat ID 要重新啟動伺服器（`Ctrl+C` 後再 `python -m api`）。

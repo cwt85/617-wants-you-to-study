@@ -2,12 +2,14 @@
 
 - 單張圖：Bot API sendPhoto
 - 多張圖（例如闖空門抽 2 張清晰截圖）：Bot API sendMediaGroup 一次傳成相簿
+- 送到所有已啟用的群組；沒開照片的群組改送文字
 送出放在背景執行緒，網路慢或 Telegram 掛掉都不會卡住分析。
-金鑰從 .env 讀：TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID。
+金鑰從 .env 讀 TELEGRAM_BOT_TOKEN；TELEGRAM_CHAT_ID 是第一個啟用的群組。
 """
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import re
@@ -19,6 +21,7 @@ import numpy as np
 import requests
 
 from ..types import format_duration
+from .telegram_store import TelegramStore
 
 log = logging.getLogger(__name__)
 
@@ -62,14 +65,14 @@ class TelegramNotifier:
         self,
         enabled: bool,
         token: str | None,
-        chat_id: str | None,
+        store: TelegramStore,
         admin_chat_id: str | None = None,
     ):
-        self.enabled = enabled and bool(token) and bool(chat_id)
+        self.enabled = enabled and bool(token)
         if enabled and not self.enabled:
-            log.warning("Telegram 已啟用，但 .env 缺少 TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID，不會送出")
+            log.warning("Telegram 已啟用，但 .env 缺少 TELEGRAM_BOT_TOKEN，不會送出")
         self.token = token
-        self.chat_id = chat_id
+        self.store = store
         # 系統異常通知只送給獨立設定的 TELEGRAM_ADMIN_CHAT_ID，避免把系統告警送到一般學生群組
         self.admin_chat_id = (admin_chat_id or "").strip() or None
         self._warned_no_admin = False
@@ -89,44 +92,38 @@ class TelegramNotifier:
                     log.warning("未設定 TELEGRAM_ADMIN_CHAT_ID，系統異常通知僅寫入紀錄，不送往一般群組")
                     self._warned_no_admin = True
                 return
-            target = self.admin_chat_id
-        else:
-            target = self.chat_id
-        if not target:
+            self._pool.submit(self._post_text, self.admin_chat_id, html.escape(text))
             return
-        self._pool.submit(self._post_text, target, text)
+        for group in self.store.groups(enabled_only=True):
+            self._pool.submit(self._post_text, group["chat_id"], html.escape(text))
 
-    def send_photo(self, image: np.ndarray, caption: str) -> None:
-        """非同步送出單張截圖；未啟用時只寫 log。"""
-        log.info("警報：%s", caption)
-        if not self.enabled:
-            return
-        ok, jpg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 85])
-        if not ok:
-            return
-        self._pool.submit(self._post_single, jpg.tobytes(), caption)
+    def send_photo(self, image: np.ndarray, caption: str, *, tag: tuple[str, str] | None = None) -> None:
+        """非同步送出單張截圖；未啟用時只寫 log。tag 為 (文字中的稱呼, 換成的 HTML)。"""
+        self.send_photos([image], caption, tag=tag)
 
-    def send_photos(self, images: list[np.ndarray], caption: str) -> None:
-        """非同步送出多張截圖（成組相簿）；只有 1 張時自動退回 send_photo。"""
+    def send_photos(self, images: list[np.ndarray], caption: str, *, tag: tuple[str, str] | None = None) -> None:
+        """非同步送出截圖到所有已啟用的群組，多張時成組相簿。"""
         if not images:
-            return
-        if len(images) == 1:
-            self.send_photo(images[0], caption)
             return
         log.info("警報（%d 張圖）：%s", len(images), caption)
         if not self.enabled:
             return
+        text = html.escape(caption)
+        if tag:
+            label, mention = tag
+            text = text.replace(f"叫{html.escape(label)}不要", f"叫 {mention} 不要", 1)
         jpgs: list[bytes] = []
         for img in images[:10]:
             ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
             if ok:
                 jpgs.append(jpg.tobytes())
-        if not jpgs:
-            return
-        if len(jpgs) == 1:
-            self._pool.submit(self._post_single, jpgs[0], caption)
-        else:
-            self._pool.submit(self._post_group, jpgs, caption)
+        for group in self.store.groups(enabled_only=True):
+            if not group["photos"] or not jpgs:
+                self._pool.submit(self._post_text, group["chat_id"], text)
+            elif len(jpgs) == 1:
+                self._pool.submit(self._post_single, group["chat_id"], jpgs[0], text)
+            else:
+                self._pool.submit(self._post_group, group["chat_id"], jpgs, text)
 
     def _record_result(self, ok: bool, err: str | None = None) -> None:
         with self._stat_lock:
@@ -137,64 +134,46 @@ class TelegramNotifier:
                 self.consecutive_failures += 1
                 self.last_error = err
 
-    def _post_text(self, chat_id: str, text: str) -> None:
+    def _post(self, url: str, chat_id: int | str, data: dict, files: dict | None = None, *, retry: bool = True) -> None:
         try:
-            resp = requests.post(
-                API_MESSAGE.format(token=self.token),
-                data={"chat_id": chat_id, "text": text[:4096]},
-                timeout=30,
-            )
-            if not resp.ok:
-                self._record_result(False, f"HTTP {resp.status_code}")
-                log.warning("Telegram 文字回應錯誤 %s：%s", resp.status_code, resp.text[:200])
-            else:
-                self._record_result(True)
-        except requests.RequestException as exc:
-            self._record_result(False, type(exc).__name__)
-            log.warning("Telegram 文字送出失敗：%s", type(exc).__name__)
-
-    def _post_single(self, jpg: bytes, caption: str) -> None:
-        try:
-            resp = requests.post(
-                API_PHOTO.format(token=self.token),
-                data={"chat_id": self.chat_id, "caption": caption[:1024]},
-                files={"photo": ("alert.jpg", jpg, "image/jpeg")},
-                timeout=30,
-            )
-            if not resp.ok:
-                self._record_result(False, f"HTTP {resp.status_code}")
-                log.warning("Telegram 回應錯誤 %s：%s", resp.status_code, resp.text[:200])
-            else:
-                self._record_result(True)
+            resp = requests.post(url.format(token=self.token), data={"chat_id": chat_id, **data}, files=files, timeout=30)
         except requests.RequestException as exc:
             self._record_result(False, type(exc).__name__)
             log.warning("Telegram 送出失敗：%s", type(exc).__name__)
+            return
+        if resp.ok:
+            self._record_result(True)
+            return
+        try:
+            new_id = resp.json().get("parameters", {}).get("migrate_to_chat_id")
+        except (ValueError, AttributeError):
+            new_id = None
+        if new_id and retry:  # 群組升級成超級群組，換新 id 重送
+            self.store.migrate(int(chat_id), new_id)
+            self._post(url, new_id, data, files, retry=False)
+            return
+        if resp.status_code == 403 and "group" in resp.text and chat_id != self.admin_chat_id:  # bot 已被移出群組
+            self.store.mark_left(int(chat_id))
+        self._record_result(False, f"HTTP {resp.status_code}")
+        log.warning("Telegram 回應錯誤 %s：%s", resp.status_code, resp.text[:200])
 
-    def _post_group(self, jpgs: list[bytes], caption: str) -> None:
+    def _post_text(self, chat_id: int | str, text: str) -> None:
+        self._post(API_MESSAGE, chat_id, {"text": text[:4096], "parse_mode": "HTML"})
+
+    def _post_single(self, chat_id: int, jpg: bytes, caption: str) -> None:
+        self._post(API_PHOTO, chat_id, {"caption": caption, "parse_mode": "HTML"},
+                   {"photo": ("alert.jpg", jpg, "image/jpeg")})
+
+    def _post_group(self, chat_id: int, jpgs: list[bytes], caption: str) -> None:
         media = []
         files = {}
         for i, jpg in enumerate(jpgs):
-            key = f"photo{i}"
-            item: dict[str, str] = {"type": "photo", "media": f"attach://{key}"}
+            item: dict[str, str] = {"type": "photo", "media": f"attach://photo{i}"}
             if i == 0:
-                item["caption"] = caption[:1024]
+                item.update(caption=caption, parse_mode="HTML")
             media.append(item)
-            files[key] = (f"alert_{i + 1}.jpg", jpg, "image/jpeg")
-        try:
-            resp = requests.post(
-                API_MEDIA_GROUP.format(token=self.token),
-                data={"chat_id": self.chat_id, "media": json.dumps(media, ensure_ascii=False)},
-                files=files,
-                timeout=30,
-            )
-            if not resp.ok:
-                self._record_result(False, f"HTTP {resp.status_code}")
-                log.warning("Telegram 相簿回應錯誤 %s：%s", resp.status_code, resp.text[:200])
-            else:
-                self._record_result(True)
-        except requests.RequestException as exc:
-            self._record_result(False, type(exc).__name__)
-            log.warning("Telegram 相簿送出失敗：%s", type(exc).__name__)
+            files[f"photo{i}"] = (f"alert_{i + 1}.jpg", jpg, "image/jpeg")
+        self._post(API_MEDIA_GROUP, chat_id, {"media": json.dumps(media, ensure_ascii=False)}, files)
 
     def shutdown(self) -> None:
         self._pool.shutdown(wait=False)

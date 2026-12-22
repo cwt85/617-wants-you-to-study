@@ -1,8 +1,8 @@
 """入口區、進出計數、闖空門偵測與進場雙清晰截圖挑選（規格 2.4）。
 
 流程：
-- 進場：人從入口區走進室內（狀態 入口區 → 室內）。
-- 離場：人從室內走進入口區後消失（追蹤跟丟超過容忍時間，且最後位置在入口區）。
+- 進場：門開著（或剛關上）時，有人在門邊出現。
+- 離場：有人在門邊消失（追蹤跟丟超過容忍時間），且當時門開著。
 - 進場後 3~4 秒內持續緩衝該人員畫面，計算銳利度（Laplacian 方差）。
 - 等 window_after 秒檢查刷卡紀錄（檔案模擬或門禁 HTTP API）：
   - 有刷卡 → 丟棄緩衝畫面。
@@ -15,7 +15,7 @@ import logging
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,24 +53,98 @@ class ZoneEvent:
     person_name: str | None = None
 
 
+class DoorSensor:
+    """用畫面判斷門是否開著。
+
+    入口區框的是開門時門板會出現的牆面：關門時是平整的牆，邊緣很少；
+    開門時門板的門框、窗與把手會帶來大量邊緣。人會遮住牆面，所以先扣掉人框。
+    """
+
+    EDGE_LEVEL = 5.0          # 梯度超過這個值算邊緣（灰階）
+    OPEN_RATIO = 0.12         # 邊緣比例高於此值 = 開門
+    CLOSE_RATIO = 0.10        # 低於此值 = 關門，中間維持原狀態
+    MIN_VISIBLE = 0.3         # 沒被人遮住的比例低於此值時不判斷
+    BOX_MEMORY_SECONDS = 1.5  # 漏偵測一兩張時，仍扣掉剛才的人框
+    WIDTH = 324
+
+    def __init__(self) -> None:
+        self.is_open = False
+        self._boxes: deque[tuple[float, tuple[float, float, float, float]]] = deque()
+        self._mask_key: tuple | None = None
+        self._mask: np.ndarray | None = None
+        self._roi = (0, 0, 0, 0)
+
+    def _prepare(self, polygon: list[tuple[float, float]], w: int, h: int) -> None:
+        key = (tuple(polygon), w, h)
+        if key == self._mask_key:
+            return
+        mask = np.zeros((h, w), np.uint8)
+        pts = np.array([[int(x * w), int(y * h)] for x, y in polygon], np.int32)
+        cv2.fillPoly(mask, [pts], 1)
+        # 邊界與下半部有門框、鞋子等固定雜物，只看上方 40%
+        mask = cv2.erode(mask, np.ones((5, 5), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
+        top, bottom = int(pts[:, 1].min()), int(pts[:, 1].max())
+        mask[int(top + (bottom - top) * 0.4):] = 0
+        self._mask_key, self._mask = key, mask
+        ys, xs = np.nonzero(mask)
+        self._roi = (0, 0, 0, 0) if len(xs) == 0 else (
+            max(0, int(xs.min()) - 1), max(0, int(ys.min()) - 1), int(xs.max()) + 2, int(ys.max()) + 2)
+
+    def update(self, image: np.ndarray, people: list[Person], polygon: list[tuple[float, float]], now: float) -> bool:
+        ih, iw = image.shape[:2]
+        w = min(self.WIDTH, iw)
+        h = max(1, round(ih * w / iw))
+        self._prepare(polygon, w, h)
+        for p in people:
+            self._boxes.append((now, p.xyxy))
+        while self._boxes and now - self._boxes[0][0] > self.BOX_MEMORY_SECONDS:
+            self._boxes.popleft()
+        x1, y1, x2, y2 = self._roi
+        if x2 <= x1:
+            return self.is_open
+        mask = self._mask[y1:y2, x1:x2].copy()
+        total = int(mask.sum())
+        k = w / iw
+        for _, (bx1, by1, bx2, by2) in self._boxes:
+            mask[max(0, int(by1 * k) - 3 - y1):max(0, int(by2 * k) + 3 - y1),
+                 max(0, int(bx1 * k) - 3 - x1):max(0, int(bx2 * k) + 3 - x1)] = 0
+        if total == 0 or mask.sum() < total * self.MIN_VISIBLE:
+            return self.is_open
+        small = cv2.resize(image, (w, h), interpolation=cv2.INTER_AREA)[y1:y2, x1:x2]
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        ratio = float((np.hypot(gx, gy)[mask > 0] / 8 > self.EDGE_LEVEL).mean())
+        self.is_open = ratio > (self.CLOSE_RATIO if self.is_open else self.OPEN_RATIO)
+        return self.is_open
+
+
 @dataclass
 class _TrackState:
-    in_entrance: bool
-    was_indoor: bool = False   # 曾經在室內出現過（離場的必要條件）
-    came_from_entrance: bool = False
+    box: tuple[float, float, float, float]  # 最後一次看到的框
+    entering: bool                          # 開門時在門邊出現，等待確認進場
+    hits: int = 1
 
 
 class EntranceCounter:
+    """進出計數：門開著時，在門邊出現算進場、在門邊消失算離場。
+
+    關著門時在門邊走動、被遮住或追蹤中斷都不計數。
+    """
+
+    NEAR_RATIO = 0.12           # 人框與入口區的水平距離在畫面寬度的此比例內 = 門邊
+    ENTER_AFTER_OPEN = 4.0      # 門開著或剛關上幾秒內出現，算進場
+    EXIT_BEFORE_OPEN = 4.0      # 最後一次看到人之後幾秒內門開著，算離場
+    EXIT_AFTER_OPEN = 1.0       # 門剛關上幾秒內消失，仍算離場
+    MIN_HITS = 2                # 至少看到幾次才計數，濾掉單張誤偵測
+    HISTORY_SECONDS = 120.0
+
     def __init__(self, polygon: list[list[float]] | None = None):
         self.set_polygon(polygon or [])
         self._states: dict[int, _TrackState] = {}
+        self._door_open_at: deque[float] = deque()  # 門開著的畫面時間
         self.count_in = 0
         self.count_out = 0
-
-    @property
-    def occupancy(self) -> int:
-        """場域人數 = 進場 − 離場；漏算時可能是負數。"""
-        return self.count_in - self.count_out
 
     def set_polygon(self, polygon: list[list[float]]) -> None:
         """polygon 是 0~1 的比例座標；少於 3 點代表不啟用。"""
@@ -80,43 +154,51 @@ class EntranceCounter:
     def enabled(self) -> bool:
         return bool(self.polygon)
 
-    def _inside(self, center: tuple[float, float], size: tuple[int, int]) -> bool:
+    def _near_door(self, box: tuple[float, float, float, float], size: tuple[int, int]) -> bool:
         w, h = size
-        return point_in_polygon(center[0] / w, center[1] / h, self.polygon)
+        xs = [x * w for x, _ in self.polygon]
+        ys = [y * h for _, y in self.polygon]
+        gap = max(min(xs) - box[2], box[0] - max(xs), 0)
+        return gap <= self.NEAR_RATIO * w and box[3] >= min(ys) and box[1] <= max(ys)
 
-    def update(self, people: list[Person], gone: list[Disappeared], size: tuple[int, int], now: float) -> list[ZoneEvent]:
+    def _door_opened_between(self, start: float, end: float) -> bool:
+        return any(start <= t <= end for t in self._door_open_at)
+
+    def update(self, people: list[Person], gone: list[Disappeared], size: tuple[int, int], now: float,
+               door_open: bool = False) -> list[ZoneEvent]:
         """size = (寬, 高)。每張畫面呼叫一次。"""
         if not self.enabled:
             return []
+        if door_open:
+            self._door_open_at.append(now)
+        while self._door_open_at and now - self._door_open_at[0] > self.HISTORY_SECONDS:
+            self._door_open_at.popleft()
+
         events: list[ZoneEvent] = []
         for p in people:
-            inside = self._inside(p.center, size)
             st = self._states.get(p.number)
             if st is None:
-                # 第一次出現：記住是不是從入口區冒出來的
-                self._states[p.number] = _TrackState(in_entrance=inside, was_indoor=not inside, came_from_entrance=inside)
+                entering = self._near_door(p.xyxy, size) and self._door_opened_between(now - self.ENTER_AFTER_OPEN, now)
+                self._states[p.number] = _TrackState(box=p.xyxy, entering=entering)
                 continue
-            if st.in_entrance and not inside:
-                # 入口區 → 室內 = 進場（同一人只算一次，避免在邊界來回抖動重複計數）
-                if st.came_from_entrance:
-                    events.append(ZoneEvent("in", p.number, now))
-                    self.count_in += 1
-                    st.came_from_entrance = False
-            if not inside:
-                st.was_indoor = True
-            st.in_entrance = inside
+            st.box = p.xyxy
+            st.hits += 1
+            if st.entering and st.hits >= self.MIN_HITS:
+                st.entering = False
+                events.append(ZoneEvent("in", p.number, now))
+                self.count_in += 1
 
         for g in gone:
             st = self._states.pop(g.number, None)
-            if st is None:
+            if st is None or st.hits < self.MIN_HITS or not self._near_door(st.box, size):
                 continue
-            if st.in_entrance and st.was_indoor and self._inside(g.center, size):
+            if self._door_opened_between(g.last_seen - self.EXIT_AFTER_OPEN, g.last_seen + self.EXIT_BEFORE_OPEN):
                 events.append(ZoneEvent("out", g.number, g.last_seen))
                 self.count_out += 1
         return events
 
     def reset(self) -> None:
-        """每日 0 點歸零。"""
+        """每日 0 點歸零今日進出數；場域人數由 EventStore 計算，不受影響。"""
         self._states.clear()
         self.count_in = 0
         self.count_out = 0

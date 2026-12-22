@@ -24,8 +24,8 @@ RUN pip uninstall -y opencv-python && pip install --force-reinstall --no-deps op
 # 建置時就把模型權重下載好（含 YOLOE 的文字編碼器），容器啟動不必連外
 RUN python -c "from ultralytics import YOLO, YOLOE; YOLO('yolo26n-pose.pt'); YOLO('yolo26n.pt'); m = YOLOE('yoloe-26s-seg.pt'); m.set_classes(['game controller'])"
 COPY . .
-# 人臉模型（YuNet、SFace）也在建置時下載
-RUN python -c "from pathlib import Path; from vision.faces import FaceModels; FaceModels(Path('models'))"
+# 人臉模型（YuNet、ArcFace）與手部骨架模型（Palm、HandPose）也在建置時下載
+RUN python -c "from pathlib import Path; from vision.faces import FaceModels; from vision.gesture import HandModels; FaceModels(Path('models')); HandModels(Path('models'))"
 COPY --from=frontend /frontend/dist ./frontend/dist
 EXPOSE 8080
 # 容器內要綁 0.0.0.0，對外只開在內網由 compose 的 ports 控制

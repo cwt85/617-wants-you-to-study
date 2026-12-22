@@ -3,6 +3,7 @@ import { useRef, useState } from "react";
 import { api, formatDuration, formatTime, snapshotUrl, type BehaviorCode, who } from "../api";
 import { IconAlert, IconCamera, IconChevronRight, IconMaximize, IconRefresh } from "../components/Icons";
 import Lightbox, { type LightboxItem } from "../components/Lightbox";
+import OccupancyCard from "../components/OccupancyCard";
 import { usePolling } from "../usePolling";
 
 function StatusBadge({ ok, label }: { ok: boolean | null; label: string }) {
@@ -107,6 +108,21 @@ export default function LivePage() {
   const { data: state, error } = usePolling(api.state, 1000);
   const { data: recentEvents } = usePolling(() => api.events({ limit: 4, offset: 0 }), 8000);
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
+  const [togglingSkeleton, setTogglingSkeleton] = useState(false);
+  const [skeletonErr, setSkeletonErr] = useState<string | null>(null);
+
+  const toggleSkeleton = async () => {
+    if (!state?.gesture || togglingSkeleton) return;
+    setTogglingSkeleton(true);
+    setSkeletonErr(null);
+    try {
+      await api.saveConfig({ gesture: { show_skeleton: !state.gesture.show_skeleton } });
+    } catch (e) {
+      setSkeletonErr(`骨架切換失敗：${(e as Error).message}`);
+    } finally {
+      setTogglingSkeleton(false);
+    }
+  };
 
   const eventAction = (ev: { behavior: BehaviorCode; description: string | null }) => {
     const desc = ev.description?.replace(/[，。、！？,.!?\s]+/g, "") ?? "";
@@ -135,6 +151,27 @@ export default function LivePage() {
   return (
     <div className="grid gap-4 lg:grid-cols-[1fr_320px]">
       <div className="space-y-3">
+        {state?.gesture?.enabled && state.gesture.door_open && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border-2 border-emerald-500 bg-emerald-50 px-4 py-3 text-emerald-950 shadow-xs">
+            <div className="flex items-center gap-3">
+              <span className="rounded-md bg-emerald-600 px-2.5 py-1 text-sm font-bold tracking-wide text-white">
+                開門
+              </span>
+              <div>
+                <div className="text-sm font-semibold">
+                  中指手勢觸發開門 — {state.gesture.door_open_by ?? "已命名成員"}
+                </div>
+                <div className="text-xs text-emerald-800">
+                  已通過人臉與姓名辨識（目前為 Web 顯示模式，未實際驅動門鎖）
+                </div>
+              </div>
+            </div>
+            <span className="font-mono-num rounded-md bg-emerald-100 px-2 py-1 text-xs font-medium text-emerald-800">
+              {state.gesture.door_open_remaining_s.toFixed(0)}s
+            </span>
+          </div>
+        )}
+
         <LiveStream />
 
         <div className="rounded-xl border border-zinc-200 bg-white px-3.5 py-2.5 shadow-xs">
@@ -142,6 +179,12 @@ export default function LivePage() {
             <div className="mb-2 flex items-center gap-1.5 text-xs text-rose-600">
               <IconAlert className="h-4 w-4 shrink-0" />
               <span>連不上後端：{error}</span>
+            </div>
+          )}
+          {skeletonErr && (
+            <div className="mb-2 flex items-center gap-1.5 text-xs text-rose-600">
+              <IconAlert className="h-4 w-4 shrink-0" />
+              <span>{skeletonErr}</span>
             </div>
           )}
           {state?.error && (
@@ -168,6 +211,32 @@ export default function LivePage() {
                 <StatusBadge ok={state.source_connected} label={sourceLabel} />
                 <StatusBadge ok={state.vlm_enabled} label="多模態" />
                 <StatusBadge ok={state.telegram_enabled} label="Telegram" />
+                {state.gesture && (
+                  <>
+                    <StatusBadge
+                      ok={state.gesture.enabled}
+                      label={
+                        state.gesture.door_open
+                          ? "手勢：開門"
+                          : state.gesture.middle_finger_detected
+                            ? "手勢：偵測到中指"
+                            : `手勢（手 ${state.gesture.hands_detected}）`
+                      }
+                    />
+                    <button
+                      type="button"
+                      disabled={togglingSkeleton}
+                      onClick={toggleSkeleton}
+                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium transition ${
+                        state.gesture.show_skeleton
+                          ? "border-sky-300 bg-sky-50 text-sky-800 hover:bg-sky-100"
+                          : "border-zinc-200 bg-zinc-50 text-zinc-600 hover:bg-zinc-100"
+                      }`}
+                    >
+                      骨架：{state.gesture.show_skeleton ? "開" : "關"}
+                    </button>
+                  </>
+                )}
                 {state.monitoring_active === false && (
                   <StatusBadge
                     ok={null}
@@ -187,35 +256,58 @@ export default function LivePage() {
       </div>
 
       <aside className="space-y-4">
-        {state?.zone_enabled && (
-          <section className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs">
-            <div className="flex items-baseline justify-between">
-              <h2 className="text-sm font-semibold text-zinc-900">場域人數</h2>
-              <span className={`font-mono-num text-3xl font-bold ${state.occupancy < 0 ? "text-rose-600" : "text-zinc-900"}`}>
-                {state.occupancy}
+        {state?.gesture?.enabled && (
+          <section
+            className={`rounded-xl border p-4 shadow-xs ${
+              state.gesture.door_open
+                ? "border-emerald-400 bg-emerald-50/70"
+                : "border-zinc-200 bg-white"
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-zinc-900">中指開門</h2>
+              <span
+                className={`rounded-md px-2 py-0.5 text-xs font-semibold ${
+                  state.gesture.door_open
+                    ? "bg-emerald-600 text-white"
+                    : state.gesture.middle_finger_detected
+                      ? "bg-amber-100 text-amber-800"
+                      : "bg-zinc-100 text-zinc-600"
+                }`}
+              >
+                {state.gesture.door_open
+                  ? "開門"
+                  : state.gesture.middle_finger_detected
+                    ? "偵測到中指"
+                    : "待命中"}
               </span>
             </div>
-            <div className="mt-3 grid grid-cols-3 gap-2 border-t border-zinc-100 pt-3 text-center">
-              <div>
-                <div className="font-mono-num text-xl font-semibold text-zinc-900">{state.counts_today.in}</div>
-                <div className="text-xs text-zinc-500">進場</div>
-              </div>
-              <div>
-                <div className="font-mono-num text-xl font-semibold text-zinc-900">{state.counts_today.out}</div>
-                <div className="text-xs text-zinc-500">離場</div>
-              </div>
-              <a href="#events/zone" className="rounded-lg py-0.5 transition hover:bg-rose-50">
-                <div className="font-mono-num text-xl font-semibold text-rose-600">{state.counts_today.intrusions}</div>
-                <div className="text-xs text-zinc-500">未刷卡</div>
-              </a>
-            </div>
+            {state.gesture.door_open && (
+              <p className="mt-1.5 text-xs text-zinc-600">
+                {`觸發者：${state.gesture.door_open_by ?? "—"}（剩餘 ${state.gesture.door_open_remaining_s.toFixed(0)} 秒）`}
+              </p>
+            )}
+            {state.gesture.recent.length > 0 && (
+              <ul className="mt-2.5 space-y-1 border-t border-zinc-100 pt-2">
+                {state.gesture.recent.slice(0, 4).map((item, idx) => (
+                  <li key={`${item.at}-${idx}`} className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-emerald-800">
+                      開門 · {item.person_name} #{item.person_no}
+                    </span>
+                    <span className="font-mono-num text-[11px] text-zinc-500">{formatTime(item.at)}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
           </section>
         )}
+
+        {state?.zone_enabled && <OccupancyCard state={state} />}
 
         <section className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs">
           <div className="mb-3 flex items-center justify-between">
             <h2 className="text-sm font-semibold text-zinc-900">畫面中的人</h2>
-            <span className="font-mono-num text-xs text-zinc-500">{state?.people.length ?? 0} 人</span>
+            <span className="font-mono-num text-xs text-zinc-500">{state?.people.filter((p) => !p.empty).length ?? 0} 人</span>
           </div>
 
           {state && state.people.length === 0 ? (
@@ -230,15 +322,43 @@ export default function LivePage() {
                     key={p.number}
                     className={`rounded-lg border p-2.5 text-sm ${
                       hasAlert ? "border-rose-200 bg-rose-50/50" : "border-zinc-200 bg-zinc-50/40"
-                    }`}
+                    } ${p.empty ? "opacity-50" : ""}`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-zinc-900">{p.label}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-semibold text-zinc-900">{p.label}</span>
+                        {state.gesture?.enabled && (
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                              p.named ? "bg-emerald-50 text-emerald-700" : "bg-zinc-100 text-zinc-500"
+                            }`}
+                          >
+                            {p.named ? "已命名" : "未命名"}
+                          </span>
+                        )}
+                      </div>
                       <span className={`text-xs ${hasAlert ? "font-medium text-rose-600" : "text-zinc-500"}`}>
                         {entries.length === 0 ? (p.activity ?? "正常") : hasAlert ? "已超標" : "累計中"}
                       </span>
                     </div>
-                    {p.activity_detail && entries.length === 0 && (
+                    {p.gesture_status && (
+                      <div
+                        className={`mt-1.5 inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium ${
+                          p.gesture_status === "door_open"
+                            ? "bg-emerald-600 text-white"
+                            : p.gesture_status === "holding"
+                              ? "bg-emerald-100 text-emerald-800"
+                              : "bg-amber-100 text-amber-800"
+                        }`}
+                      >
+                        {p.gesture_status === "door_open"
+                          ? "開門（中指手勢已通過姓名驗證）"
+                          : p.gesture_status === "holding"
+                            ? `偵測到中指，確認中（${(p.gesture_hold_s ?? 0).toFixed(1)}s）`
+                            : "偵測到中指（尚未輸入姓名，不開門）"}
+                      </div>
+                    )}
+                    {p.activity_detail && p.activity_detail !== p.activity && entries.length === 0 && (
                       <p className="mt-1 text-xs text-zinc-500">{p.activity_detail}</p>
                     )}
                     {entries.length > 0 && (
@@ -248,8 +368,8 @@ export default function LivePage() {
                           const over = limit !== undefined && sec >= limit;
                           const pct = limit && limit > 0 ? Math.min(100, Math.round((sec / limit) * 100)) : 100;
                           const labelText =
-                            code === "B0" && p.activity
-                              ? `${state.behavior_names[code]}（${p.activity}）`
+                            code === "B0" && (p.activity_detail || p.activity)
+                              ? `${state.behavior_names[code]}（${p.activity_detail || p.activity}）`
                               : (state.behavior_names[code] ?? "沒在讀書");
                           return (
                             <div key={code} className="space-y-1">

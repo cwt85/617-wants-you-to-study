@@ -58,16 +58,44 @@ rules:                     # 姿態規則與姿勢變化保護參數
 
 faces:                     # 人臉自動歸人；臉部照片與特徵存在 data_dir，不進版控
   enabled: true
-  model_dir: models          # YuNet 與 SFace 模型，第一次使用時自動下載
+  model_dir: models          # YuNet 與 ArcFace 模型目錄，第一次使用時自動下載
+  recognizer: arcface_r50    # arcface_r50（512 維最高準度）| arcface_mbf（512 維輕量快速）| sface（128 維舊版）
   interval_seconds: 0.5      # 還沒認出的人，每隔幾秒試一次
-  resample_seconds: 10       # 已認出的人，每隔幾秒補存一張樣本
+  resample_seconds: 10       # 已認出的人，每隔幾秒嘗試補存一張高畫質樣本
   det_score: 0.75            # 人臉偵測分數下限；太低會把桌面、雜物當成臉
-  min_face_px: 28            # 原始畫面裡臉寬小於此值就不用
+  min_face_px: 30            # 原始畫面裡臉寬小於此值不拿來比對
   min_eye_ratio: 0.3         # 兩眼距離 / 臉寬；低於此值是側臉，不用
-  min_frontal: 0.5           # 鼻子偏離兩眼中線的程度，越接近 1 越正面
-  min_quality: 0.6           # 偵測分數 × 大小 × 正面程度（擋掉暗光低品質雜訊）
-  match_threshold: 0.40      # 餘弦相似度高於此值算同一人
+  min_frontal: 0.5           # 鼻子偏離兩眼中線的程度，越接近 1 越正
+  min_pitch: 0.25            # 鼻子在眼睛與嘴角之間的垂直對稱度（擋嚴重低頭）
+  min_quality: 0.55          # 偵測分數 × 大小 × 正面程度 × 俯仰度
+  min_sharpness: 6.0         # 對齊臉部的 Laplacian 銳利度下限（擋走動殘影）
+  match_threshold: 0.45      # Top-3 餘弦相似度下限（雙門檻之一，依 ArcFace 512 維實測校準）
+  centroid_threshold: 0.42   # 與該人整體質心（平均原型）相似度下限（防黑洞吸人）
+  match_margin: 0.05         # 第一名與第二名的分數安全差距，太接近則觀望不硬猜
+  confirm_hits: 2            # 同一編號需連續命中幾次才鎖定身分（防單幀誤判）
+  confirm_window_seconds: 10 # 多幀確認的有效時間窗（秒）
+  new_person_threshold: 0.48 # 建立新代號時兩張臉的最低相似度
+  # 自動補存樣本的嚴格門檻（維持自動學習，但只收極高可信度且清晰的正面臉）
+  learn_threshold: 0.58          # 自動補存：Top-3 相似度下限
+  learn_centroid_threshold: 0.55 # 自動補存：與該人質心相似度下限
+  learn_min_quality: 0.68        # 自動補存：品質分數下限
+  learn_min_face_px: 36          # 自動補存：原始臉寬下限（像素）
+  learn_min_sharpness: 12.0      # 自動補存：銳利度下限
   max_samples: 30            # 每人最多保留幾張臉部照片
+
+gesture:                   # 手部骨架與中指開門偵測（OpenCV Zoo ONNX，純 CPU）
+  enabled: true              # 是否啟用手部與中指手勢偵測
+  show_skeleton: true        # 在即時畫面繪製身體 17 點＋手部 21 點骨架，方便確認辨識狀態
+  model_dir: models          # Palm + HandPose ONNX 模型目錄（首次啟動自動下載）
+  interval_seconds: 0.35     # 手部推論間隔秒數（兼顧流暢度與 CPU 負載）
+  hold_seconds: 0.4          # 中指持續幾秒才觸發開門（防單幀誤判）
+  cooldown_seconds: 8        # 觸發開門後的冷卻秒數
+  display_seconds: 6         # Web 端「開門」提示維持顯示秒數
+  require_named_face: true   # 必須已辨識人臉且已設定姓名才觸發開門
+  unlock_door: false         # false = 僅在 Web 顯示「開門」（不實際驅動門鎖）
+  palm_score: 0.40           # 手掌偵測分數門檻
+  hand_conf: 0.60            # 手部 21 點骨架信心門檻
+  min_wrist_conf: 0.25       # 人體手腕關鍵點最低信心
 
 vlm:
   enabled: false
@@ -83,7 +111,8 @@ vlm:
   jpeg_quality: 80         # 送給 VLM 的 JPEG 壓縮品質
 
 zones:
-  # 入口區多邊形，座標用 0~1 的比例（左上角為 0,0）。空陣列 = 不啟用進出計數
+  # 入口區多邊形：框住開門時門板會出現的牆面，用來判斷門是否開著。
+  # 座標用 0~1 的比例（左上角為 0,0）。空陣列 = 不啟用進出計數
   entrance: []
   swipe_source:
     type: none             # none | file | door_api
@@ -98,6 +127,7 @@ zones:
 alerts:
   telegram:
     enabled: false         # TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID 放在 .env
+  require_face: true       # 只對認出臉的人計時與警報（有沒有命名都算）；faces.enabled 為 false 時不限制
   cooldown_seconds: 60     # 同人警報冷卻秒數（短時間內再摸魚不洗版，並延續累計時間）
   stage2_seconds: 60       # 第二階段累計門檻秒數（例如滿 60 秒提醒「已1分鐘」；0/null = 停用）
   repeat_minutes: 5        # 第二階段後仍未停止，每隔幾分鐘再提醒一次

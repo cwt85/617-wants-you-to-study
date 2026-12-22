@@ -18,7 +18,7 @@ import logging
 import math
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -29,18 +29,21 @@ from config import SERVER_DIR, Config
 
 from . import behaviors
 from .alerts import TelegramNotifier, behavior_message
+from .alerts.telegram_bot import TelegramBot
+from .alerts.telegram_store import TelegramStore
 from .behaviors import Action, BehaviorTimer, FeatureExtractor, TimerEvent
 from .detect import Detector
 from .events import EventStore
 from .faces import FaceIdentifier
 from .faces.store import FaceStore
+from .gesture import GestureRecognizer, draw_hand_skeletons, draw_pose_skeleton
 from .health import HealthMonitor
 from .schedule import is_monitoring_time
 from .sources import FrameSource, create_source
 from .track import DailyNumberer
 from .types import Box, Frame, Person, format_duration
-from .vlm import ACTIVITY_LABELS, WHITELIST_ACTIVITIES, VlmDescriber
-from .zones import EntranceCounter, EntryFrameBuffer, IntrusionDetector, create_swipe_source
+from .vlm import ACTIVITY_LABELS, EMPTY, WHITELIST_ACTIVITIES, VlmDescriber
+from .zones import DoorSensor, EntranceCounter, EntryFrameBuffer, IntrusionDetector, create_swipe_source
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +52,7 @@ DB_REFRESH_SECONDS = 10  # 進行中事件每隔多久把持續秒數寫回資�
 # 標註顏色（BGR）
 COLOR_NORMAL = (80, 200, 80)
 COLOR_ALERT = (40, 40, 230)
+COLOR_EMPTY = (150, 150, 150)
 COLOR_ZONE = (255, 180, 0)
 
 VLM_EVIDENCE_CODES = frozenset({"B0", "B1", "B3", "B5", "B6"})
@@ -90,15 +94,22 @@ class Pipeline:
         self.vlm = VlmDescriber(cfg.get("vlm"), Config.secret("VLM_API_KEY"))
         self.face_store = FaceStore(store, cfg.get("faces.max_samples", 30))
         self.faces = FaceIdentifier(cfg.get("faces"), self.face_store, on_identified=self._on_face_identified)
+        self.gesture = GestureRecognizer(cfg.get("gesture"))
         self.counter = EntranceCounter(cfg.get("zones.entrance"))
-        # 重新啟動後接續今天的進出數，畫面上的場域人數才不會歸零
+        self.door_sensor = DoorSensor()
+        # 重新啟動後接續今天的進出數；場域人數由資料庫計算，跨日也延續
         today = self.store.zone_counts(self._midnight())
         self.counter.count_in, self.counter.count_out = today["in"], today["out"]
+        self.store.init_occupancy(self._midnight())
+        self._occupancy = self.store.occupancy()
         self.intrusion = self._make_intrusion_detector()
         self._entry_frames = EntryFrameBuffer(
             capture_seconds=float(cfg.get("zones.intrusion_capture_seconds", 4.0)),
         )
+        self.telegram = TelegramStore(store, Config.secret("TELEGRAM_CHAT_ID"))
         self.notifier = self._make_notifier()
+        self.telegram_bot = TelegramBot(Config.secret("TELEGRAM_BOT_TOKEN"), self.telegram, self.face_store.names,
+                                        enabled=lambda: bool(self.cfg.get("alerts.telegram.enabled")))
         self._apply_light_config()
 
         # 執行狀態
@@ -134,13 +145,14 @@ class Pipeline:
         self._jpeg_seq = 0
         self._people: list[dict] = []
         self._frame_size: tuple[int, int] | None = None
+        self._last_gesture_state: dict = {}
 
     # ---------- 設定 ----------
     def _make_notifier(self) -> TelegramNotifier:
         return TelegramNotifier(
             bool(self.cfg.get("alerts.telegram.enabled")),
             Config.secret("TELEGRAM_BOT_TOKEN"),
-            Config.secret("TELEGRAM_CHAT_ID"),
+            self.telegram,
             admin_chat_id=Config.secret("TELEGRAM_ADMIN_CHAT_ID"),
         )
 
@@ -180,6 +192,7 @@ class Pipeline:
         self.vlm.update_config(self.cfg.get("vlm"))
         self.counter.set_polygon(self.cfg.get("zones.entrance") or [])
         self.faces.update_config(self.cfg.get("faces"))
+        self.gesture.update_config(self.cfg.get("gesture"))
         self.object_every_n = max(1, int(self.cfg.get("models.object_every_n", 2)))
         self._entry_frames.capture_seconds = float(self.cfg.get("zones.intrusion_capture_seconds", 4.0))
         self.intrusion.window_before = float(self.cfg.get("zones.swipe_window_before_seconds", 60))
@@ -237,7 +250,7 @@ class Pipeline:
                 log.exception("自動清理過期資料失敗")
 
     def _on_day_reset(self, now: float) -> None:
-        """跨日 0 點歸零：暗光模式與正常模式共用，避免關燈跨日時漏做歸零。"""
+        """跨日 0 點歸零（場域人數除外）：暗光模式與正常模式共用，避免關燈跨日時漏做歸零。"""
         log.info("跨日，編號歸零")
         for ev in self.timer.end_all():
             self._handle_timer_event(ev, None, now)
@@ -245,6 +258,7 @@ class Pipeline:
         self.counter.reset()
         self.features.forget()
         self.faces.reset()
+        self.gesture.reset()
         self.timer.reset_history()
         self._vlm_anchors.clear()
         self._vlm_recheck_pending.clear()
@@ -323,10 +337,12 @@ class Pipeline:
                 gone_nums = {g.number for g in gone}
                 self.features.forget(gone_nums)
                 self.faces.forget(gone_nums)
+                self.gesture.forget(gone_nums)
                 for n in gone_nums:
                     self._vlm_anchors.pop(n, None)
                     self._vlm_recheck_pending.discard(n)
                     self._vlm_newcomer_sent.discard(n)
+            self.gesture.reset()
             self._idle_active = False
             self._prev_motion_gray = None
             min_pub_gap = 1.0 / max(self.idle_fps, 0.5) if self.idle_fps > 0 else 0.0
@@ -348,6 +364,7 @@ class Pipeline:
             and not self.timer.has_active_episodes
         )
         if can_idle and (now - self._last_detect_ts < 1.0 / self.idle_fps):
+            self.gesture.reset()
             self._idle_active = True
             self._handle_zones([], [], (w, h), now, frame.image, {})
             if now - self._last_idle_publish_ts >= 1.0 / max(self.idle_fps, 0.5):
@@ -375,6 +392,9 @@ class Pipeline:
         # 2.5) 人臉歸人：認出來的人，畫面和事件改用名字或代號（24 小時運行，讓非監控時段的進出與闖空門也能認人）
         self.faces.identify(frame.image, people, now)
 
+        # 2.6) 手部骨架與中指開門手勢（24 小時運行；僅對已辨識且已輸入姓名者觸發）
+        self.gesture.update(frame.image, people, now)
+
         # 2.8) 排程與休息時段：非監控時段／休息時段停用摸魚計時與 VLM，進出與闖空門維持 24 小時
         monitoring_now, schedule_reason = is_monitoring_time(
             now, self.cfg.get("schedule"), self.cfg.get("timezone", "Asia/Taipei")
@@ -401,6 +421,7 @@ class Pipeline:
             gone_nums = {g.number for g in gone}
             self.features.forget(gone_nums)
             self.faces.forget(gone_nums)
+            self.gesture.forget(gone_nums)
             for n in gone_nums:
                 self._vlm_anchors.pop(n, None)
                 self._vlm_recheck_pending.discard(n)
@@ -413,6 +434,8 @@ class Pipeline:
 
         # 3) 特徵 + 姿勢變化保護（人一旦站起或大移動，立刻撤銷舊的 VLM 摸魚標籤）
         feats = {}
+        unconfirmed: set[int] = set()  # 第一次判定摸魚，等下一次確認
+        empty: set[int] = set()        # 框裡沒有人
         for p in people:
             r = self.vlm.get(p.number, now)
             if r is not None and r.activity not in WHITELIST_ACTIVITIES:
@@ -429,8 +452,12 @@ class Pipeline:
             else:
                 self._vlm_anchors.pop(p.number, None)
 
-            feats[p.number] = self.features.compute(
-                p, self._objects, now, r.activity if r else None, r.timestamp if r else None)
+            if r is not None and not r.confirmed:
+                unconfirmed.add(p.number)
+            if r is not None and r.activity == EMPTY:
+                empty.add(p.number)
+            activity = (r.activity if r.confirmed else "other") if r else None
+            feats[p.number] = self.features.compute(p, self._objects, now, activity, r.timestamp if r else None)
 
         # 4) 多模態雙速輪詢（背景執行）：平時每 interval_seconds；姿勢剛變動、新人首輪、摸魚中或當幀可疑姿態提早送出
         interval = float(self.cfg.get("vlm.interval_seconds", 12))
@@ -441,6 +468,8 @@ class Pipeline:
             if f.vlm_age is None:
                 # 每個新編號只走一次急件快速通道，避免模型持續漏回半身人時永遠每 4 秒狂打 API
                 return num not in self._vlm_newcomer_sent
+            if num in unconfirmed:
+                return True  # 由 confirm_min_gap_seconds 節流
             if f.vlm_age <= refresh:
                 return False
             if f.vlm_activity is not None and f.vlm_activity not in WHITELIST_ACTIVITIES:
@@ -462,8 +491,13 @@ class Pipeline:
         # 5) 行為判定與計時（同一人優先以人臉 id 共用冷卻與第二階段累計）
         results: dict[int, dict[str, tuple[bool, float]]] = {}
         identities: dict[int, str] = {}
+        # 只對認出臉的人計時與警報（有沒有命名都算）；人臉功能停用時不限制
+        require_face = bool(self.cfg.get("alerts.require_face", True)) and bool(self.cfg.get("faces.enabled"))
         for p in people:
-            results[p.number] = behaviors.evaluate_all(feats[p.number], self.rules)
+            if p.number in empty or (require_face and p.face_id is None):
+                results[p.number] = {}
+            else:
+                results[p.number] = behaviors.evaluate_all(feats[p.number], self.rules)
             identities[p.number] = f"face:{p.face_id}" if p.face_id is not None else f"no:{p.number}"
         timer_events = self.timer.step(now, results, self.thresholds, identities=identities)
 
@@ -480,6 +514,7 @@ class Pipeline:
         gone_nums = {g.number for g in gone}
         self.features.forget(gone_nums)
         self.faces.forget(gone_nums)
+        self.gesture.forget(gone_nums)
         for n in gone_nums:
             self._vlm_anchors.pop(n, None)
             self._vlm_recheck_pending.discard(n)
@@ -562,6 +597,8 @@ class Pipeline:
         )
         # 有命名用名字，沒命名用編號（含代號）
         label = (person.name or person.label) if person else f"#{ep.number}"
+        mention = self.telegram.mention(person.face_id, label) if person else None
+        tag = (label, mention) if mention else None
         description = vlm_res.detail if vlm_res and vlm_res.detail else None
         evidence = self._evidence_image(ep.code, ep.number, image, now)
 
@@ -578,6 +615,7 @@ class Pipeline:
                 self.notifier.send_photo(
                     evidence,
                     behavior_message(label, name, description, msg_dur, cumulative=ev.cumulative),
+                    tag=tag,
                 )
 
         elif ev.action == Action.REPEAT:
@@ -598,6 +636,7 @@ class Pipeline:
                 self.notifier.send_photo(
                     evidence,
                     behavior_message(label, name, description, msg_dur, cumulative=ev.cumulative),
+                    tag=tag,
                 )
 
         elif ev.action == Action.END:
@@ -627,11 +666,13 @@ class Pipeline:
         names = {p.number: (p.name, p.face_id) for p in people}
         for g in gone:
             names.setdefault(g.number, self.faces.name_of(g.number)[::-1])
-        for ze in self.counter.update(people, gone, size, now):
+        door_open = self.counter.enabled and self.door_sensor.update(raw_image, people, self.counter.polygon, now)
+        for ze in self.counter.update(people, gone, size, now, door_open):
             name, face_id = names.get(ze.number, (None, None))
             row_id = self.store.add_zone_event(ts=ze.timestamp, person_no=ze.number, person_name=name,
                                                face_person_id=face_id, direction=ze.direction)
-            log.info("%s #%s", "進場" if ze.direction == "in" else "離場", ze.number)
+            self._occupancy = self.store.occupancy()
+            log.info("%s #%s，場域人數 %d", "進場" if ze.direction == "in" else "離場", ze.number, self._occupancy)
             if ze.direction == "in":
                 ze.row_id = row_id  # type: ignore[attr-defined]
                 ze.person_name = name
@@ -690,20 +731,37 @@ class Pipeline:
                 out[ry1:ry2, rx1:rx2] = cv2.addWeighted(overlay, 0.2, roi, 0.8, 0)
             cv2.polylines(out, [pts], True, COLOR_ZONE, 2)
 
+        if self.gesture.show_skeleton:
+            draw_pose_skeleton(out, people)
+            draw_hand_skeletons(out, self.gesture.hands)
+
         for p in people:
             x1, y1, x2, y2 = (int(v) for v in p.xyxy)
             alerting = any(sec >= self.thresholds.get(code, float("inf")) for code, sec in p.behaviors.items())
-            color = COLOR_ALERT if alerting else COLOR_NORMAL
-            cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
+            gst = self.gesture.status_of(p.number) if p.number is not None else None
+            r = self.vlm.get(p.number, now) if now is not None else None
+            if gst and gst.status == "door_open":
+                color = (60, 220, 100)
+            elif r is not None and r.activity == EMPTY:
+                color = COLOR_EMPTY
+            else:
+                color = COLOR_ALERT if alerting else COLOR_NORMAL
+            cv2.rectangle(out, (x1, y1), (x2, y2), color, 3 if (gst and gst.status == "door_open") else 2)
             vlm_tag = None
-            if now is not None:
-                r = self.vlm.get(p.number, now)
-                if r is not None:
-                    vlm_tag = "IDLE" if r.activity == "idle_at_computer" else r.activity.upper()
+            if r is not None:
+                vlm_tag = "IDLE" if r.activity == "idle_at_computer" else r.activity.upper()
             lines = [_overlay_label(p)] + [
                 f"{(vlm_tag or 'SLACK') if c == 'B0' else c} {int(s)}s"
                 for c, s in sorted(p.behaviors.items())
             ]
+            if r is not None and r.activity == EMPTY:
+                lines.append("EMPTY")
+            if gst and gst.status == "door_open":
+                lines.append("DOOR OPEN")
+            elif gst and gst.status == "holding":
+                lines.append(f"MIDDLE {gst.hold_seconds:.1f}s")
+            elif gst and gst.status == "unnamed":
+                lines.append("MIDDLE (NO NAME)")
             for i, text in enumerate(lines):
                 y = y1 - 8 - (len(lines) - 1 - i) * 22
                 if y < 16:  # 太靠上就改畫在框內
@@ -711,6 +769,18 @@ class Pipeline:
                 (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
                 cv2.rectangle(out, (x1, y - th - 4), (x1 + tw + 6, y + 4), color, -1)
                 cv2.putText(out, text, (x1 + 3, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+
+        if now is not None and self.gesture.enabled:
+            gstate = self.gesture.door_open_state(now)
+            if gstate["door_open"]:
+                who_ascii = gstate["door_open_by"] if (gstate["door_open_by"] or "").isascii() else "NAMED USER"
+                banner = f"DOOR OPEN - {who_ascii} ({gstate['door_open_remaining_s']:.0f}s)"
+                (tw, th), baseline = cv2.getTextSize(banner, cv2.FONT_HERSHEY_SIMPLEX, 0.85, 2)
+                bx1, by1 = 12, 12
+                bx2, by2 = min(w - 12, bx1 + tw + 24), by1 + th + baseline + 18
+                cv2.rectangle(out, (bx1, by1), (bx2, by2), (45, 175, 70), -1)
+                cv2.putText(out, banner, (bx1 + 12, by2 - baseline - 8),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255, 255, 255), 2, cv2.LINE_AA)
 
         info = f"{self._fps:.1f} fps  people {len(people)}"
         if dark:
@@ -722,7 +792,9 @@ class Pipeline:
         elif idle:
             info += "  [IDLE]"
         if self.counter.enabled:
-            info += f"  in {self.counter.count_in} out {self.counter.count_out}  room {self.counter.occupancy}"
+            info += f"  in {self.counter.count_in} out {self.counter.count_out}  room {self._occupancy}"
+            if self.door_sensor.is_open:
+                info += "  door open"
         (tw, th), baseline = cv2.getTextSize(info, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
         pad = 6
         bx1, by1 = 8, max(0, h - th - baseline - pad * 2 - 6)
@@ -740,17 +812,38 @@ class Pipeline:
             self._people = []
             for p in people:
                 r = self.vlm.get(p.number, now)
+                gst = self.gesture.status_of(p.number) if p.number is not None else None
                 self._people.append({
                     "number": p.number,
                     "label": p.label,
                     "name": p.name,
+                    "named": p.named,
                     "face_id": p.face_id,
                     "box": [round(v, 1) for v in p.xyxy],
                     "behaviors": {c: round(s, 1) for c, s in p.behaviors.items()},
                     "activity": ACTIVITY_LABELS.get(r.activity) if r else None,
                     "activity_detail": r.detail if r and r.detail else None,
+                    "empty": r is not None and r.activity == EMPTY,
+                    "gesture": gst.gesture if gst else None,
+                    "gesture_hold_s": round(gst.hold_seconds, 1) if gst else 0.0,
+                    "gesture_status": gst.status if gst else None,
                 })
             self._frame_size = size
+            graw = self.gesture.door_open_state(now)
+            self._last_gesture_state = {
+                **graw,
+                "door_open_at": datetime.fromtimestamp(graw["door_open_at"], tz=timezone.utc).isoformat()
+                if graw["door_open_at"] else None,
+                "recent": [
+                    {
+                        "at": datetime.fromtimestamp(item["timestamp"], tz=timezone.utc).isoformat(),
+                        "person_no": item["person_no"],
+                        "person_name": item["person_name"],
+                        "face_id": item["face_id"],
+                    }
+                    for item in graw["recent"]
+                ],
+            }
         if ok:
             with self._jpeg_cond:
                 self._jpeg = jpg.tobytes()
@@ -769,6 +862,19 @@ class Pipeline:
         with self._jpeg_cond:
             return self._jpeg
 
+    def correct_occupancy(self, count: int, note: str | None = None) -> dict:
+        item = self.store.correct_occupancy(count, ts=time.time(), note=note)
+        self._occupancy = self.store.occupancy()
+        log.info("手動修正場域人數：%d → %d", item["before"], item["count"])
+        return item
+
+    def undo_occupancy(self, base_id: int) -> dict | None:
+        item = self.store.undo_occupancy(base_id, ts=time.time())
+        if item is not None:
+            self._occupancy = self.store.occupancy()
+            log.info("復原場域人數修正 %d，目前 %d", base_id, self._occupancy)
+        return item
+
     def _midnight(self) -> datetime:
         tz = ZoneInfo(self.cfg.get("timezone", "Asia/Taipei"))
         return datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -778,6 +884,19 @@ class Pipeline:
         with self._state_lock:
             people = list(self._people)
             size = self._frame_size
+            gesture_state = dict(self._last_gesture_state) if self._last_gesture_state else {
+                "door_open": False,
+                "door_open_by": None,
+                "door_open_at": None,
+                "door_open_remaining_s": 0.0,
+                "hands_detected": 0,
+                "middle_finger_detected": False,
+                "recent": [],
+            }
+            gesture_state["enabled"] = self.gesture.enabled
+            gesture_state["show_skeleton"] = self.gesture.show_skeleton
+            gesture_state["require_named_face"] = bool(self.cfg.get("gesture.require_named_face", True))
+            gesture_state["unlock_door"] = bool(self.cfg.get("gesture.unlock_door", False))
         source = self.source
         return {
             "running": self._running,
@@ -786,11 +905,12 @@ class Pipeline:
             "people": people,
             "behavior_names": behaviors.NAMES,
             "thresholds": self.thresholds,
-            "counts_today": (counts := self.store.zone_counts(midnight)),
-            "occupancy": counts["in"] - counts["out"],  # 場域人數，計錯時可能是負數
+            "counts_today": self.store.zone_counts(midnight),
+            "occupancy": self.store.occupancy(),  # 場域人數，漏算時可能是負數
             "zone_enabled": self.counter.enabled,
             "vlm_enabled": self.vlm.enabled,
             "telegram_enabled": self.notifier.enabled,
+            "gesture": gesture_state,
             "source_type": self.cfg.get("source.type"),
             "source_connected": getattr(source, "connected", None),
             "error": self.last_error,

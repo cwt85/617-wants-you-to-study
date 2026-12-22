@@ -51,6 +51,7 @@ class Person:
     number: int | None = None          # 每日流水號（#1、#2...），由 track 模組指定
     name: str | None = None            # 人名或人臉代號（認出臉之後才有）
     face_id: int | None = None         # 人臉代號在資料庫的 id
+    named: bool = False                # 是否已設定自訂姓名（非系統自動代號 P001）
     behaviors: dict[str, float] = field(default_factory=dict)  # 目前成立的行為 → 已持續秒數
 
     @property

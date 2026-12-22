@@ -9,9 +9,9 @@ from vision.types import Box
 
 
 def test_b0_whitelist_exclusion(rules):
-    for ok_act in ("working", "studying", "walking", "other"):
+    for ok_act in ("working", "studying", "walking", "other", "empty"):
         assert not b0_slacking.evaluate(PersonFeatures(vlm_activity=ok_act, vlm_age=2.0), rules)[0]
-    for bad_act in ("phone", "sleeping", "lying", "gamepad", "computer_game", "idle_at_computer", "talking"):
+    for bad_act in ("phone", "sleeping", "lying", "gamepad", "computer_game", "idle_at_computer", "talking", "slacking"):
         assert b0_slacking.evaluate(PersonFeatures(vlm_activity=bad_act, vlm_age=2.0), rules)[0]
     # 過期的 VLM 結果不應繼續成立
     assert not b0_slacking.evaluate(PersonFeatures(vlm_activity="phone", vlm_age=60.0), rules)[0]

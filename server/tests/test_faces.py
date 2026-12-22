@@ -174,3 +174,312 @@ def test_capture_ignores_edge_neighbor_face(tmp_path):
     m_edge = MultiFaceModels("edge_only")
     ident_edge = FaceIdentifier(CFG, store, models_factory=lambda: m_edge)
     assert ident_edge._capture(IMAGE, person(upright(), number=1)) is None
+
+
+def test_split_move_and_batch_delete_samples(tmp_path):
+    """支援把誤判樣本抽離成新人員（dismerge）、移到其他人員、批次刪除，並即時重置受影響追蹤。"""
+    events = EventStore(tmp_path / "d")
+    store = FaceStore(events)
+    crop = np.zeros((112, 112, 3), np.uint8)
+
+    pid_a, _ = store.create_person(1000.0)
+    store.rename(pid_a, "小明")
+    store.add_sample(pid_a, 1001.0, 0.90, unit(1), crop)
+    store.add_sample(pid_a, 1002.0, 0.85, unit(1), crop)
+    store.add_sample(pid_a, 1003.0, 0.80, unit(2), crop)  # 誤判進來的別人
+    store.add_sample(pid_a, 1004.0, 0.78, unit(2), crop)  # 誤判進來的別人
+
+    samples_a = store.list_samples(pid_a)
+    assert samples_a is not None and len(samples_a) == 4
+    # 依時間由新到舊排序，前兩張即 1004、1003
+    wrong_ids = [samples_a[0]["id"], samples_a[1]["id"]]
+
+    # 1) 全選單一人的所有樣本不可抽離成新人員
+    all_ids = [s["id"] for s in samples_a]
+    assert store.split_samples(all_ids, "新名字") == (None, set())
+
+    # 2) 把誤判的兩張抽離成新人員「小華」
+    created, affected = store.split_samples(wrong_ids, "小華")
+    assert created is not None
+    assert created["name"] == "小華" and created["moved"] == 2
+    pid_b = created["id"]
+    assert affected == {pid_a, pid_b}
+    assert len(store.list_samples(pid_a)) == 2
+    assert len(store.list_samples(pid_b)) == 2
+
+    # reload(reset_person_ids=affected) 應清空受影響人員的當日追蹤快取
+    ident = FaceIdentifier(CFG, store)
+    ident._tracks[7] = type("T", (), {"person_id": pid_a, "last_try": 0.0, "pending": [], "match_votes": []})()
+    ident.reload(reset_person_ids=affected)
+    assert ident._tracks[7].person_id is None
+
+    # 3) 把小華的其中 1 張移回小明
+    b_samples = store.list_samples(pid_b)
+    moved, aff_move = store.move_samples([b_samples[0]["id"]], pid_a)
+    assert moved == 1 and aff_move == {pid_a, pid_b}
+    assert len(store.list_samples(pid_a)) == 3
+    assert len(store.list_samples(pid_b)) == 1
+
+    # 4) 批次刪除小華剩下那 1 張樣本
+    rem_id = store.list_samples(pid_b)[0]["id"]
+    deleted, aff_del = store.delete_samples([rem_id])
+    assert deleted == [rem_id] and aff_del == {pid_b}
+    assert len(store.list_samples(pid_b)) == 0
+
+
+def test_face_samples_api_endpoints(tmp_path):
+    """驗證 /api/faces/{id}/samples、split、move、delete 端點。"""
+    import yaml
+    from fastapi.testclient import TestClient
+
+    from api.main import create_app
+    from config import Config
+    from vision.pipeline import Pipeline
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump({"data_dir": str(tmp_path / "data"), "faces": {"enabled": False}, "gesture": {"enabled": False}}),
+        encoding="utf-8",
+    )
+    cfg = Config(cfg_path)
+    store = EventStore(cfg.data_dir())
+    pipe = Pipeline(cfg, store)
+    crop = np.zeros((112, 112, 3), np.uint8)
+    pid, _ = pipe.face_store.create_person(1000.0)
+    pipe.face_store.add_sample(pid, 1001.0, 0.9, unit(1), crop)
+    pipe.face_store.add_sample(pid, 1002.0, 0.8, unit(2), crop)
+    pipe.face_store.add_sample(pid, 1003.0, 0.7, unit(3), crop)
+
+    client = TestClient(create_app(cfg, pipe, autostart=False, password="pw"))
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+
+    res = client.get(f"/api/faces/{pid}/samples")
+    assert res.status_code == 200
+    items = res.json()["items"]
+    assert len(items) == 3
+
+    # 抽離 1 張成新人員
+    sp = client.post("/api/faces/samples/split", json={"sample_ids": [items[0]["id"]], "name": "分身測試"})
+    assert sp.status_code == 200
+    new_pid = sp.json()["person"]["id"]
+    assert sp.json()["person"]["display"] == "分身測試"
+
+    # 移轉 1 張給新人員
+    mv = client.post("/api/faces/samples/move", json={"sample_ids": [items[1]["id"]], "target_id": new_pid})
+    assert mv.status_code == 200 and mv.json()["moved"] == 1
+    assert len(client.get(f"/api/faces/{new_pid}/samples").json()["items"]) == 2
+
+    # 批次刪除
+    dl = client.post("/api/faces/samples/delete", json={"sample_ids": [items[0]["id"]]})
+    assert dl.status_code == 200 and dl.json()["deleted"] == 1
+    assert len(client.get(f"/api/faces/{new_pid}/samples").json()["items"]) == 1
+
+
+def test_dual_gate_centroid_blocks_black_hole_cluster(tmp_path):
+    """P001 若混入少數別人樣本，Top-3 可能達標，但質心門檻應擋掉該外來者避免黑洞效應。"""
+    events = EventStore(tmp_path / "d")
+    store = FaceStore(events)
+    crop = np.full((112, 112, 3), 128, np.uint8)
+    pid, _ = store.create_person(1000.0)
+    # 8 張 A 的臉 + 2 張誤混入的 B 的臉
+    for i in range(8):
+        store.add_sample(pid, 1000.0 + i, 0.9, unit(1), crop)
+    for i in range(2):
+        store.add_sample(pid, 1010.0 + i, 0.85, unit(2), crop)
+
+    class BModel(FakeModels):
+        def embed(self, image, face):
+            return unit(2), crop
+
+    cfg = {**CFG, "match_threshold": 0.42, "centroid_threshold": 0.34, "confirm_hits": 1}
+    ident = FaceIdentifier(cfg, store, models_factory=BModel)
+    p = see(ident, 9, 2000.0)
+    # B 的臉雖對 2 張混入樣本相似度 1.0（Top-3 ~0.67），但對整體質心只有 ~0.24，應被擋掉不誤判成 P001
+    assert p.face_id is None
+
+
+def test_margin_blocks_ambiguous_match(tmp_path):
+    """兩位人員分數差距小於 match_margin 時應觀望，不硬猜也不建分身。"""
+    events = EventStore(tmp_path / "d")
+    store = FaceStore(events)
+    crop = np.zeros((112, 112, 3), np.uint8)
+    va, vb = unit(10), unit(20)
+    p1, _ = store.create_person(1000.0)
+    p2, _ = store.create_person(1001.0)
+    store.add_sample(p1, 1000.0, 0.9, va, crop)
+    store.add_sample(p2, 1001.0, 0.9, vb, crop)
+
+    # 介於 A 與 B 正中間（對兩者相似度皆約 0.707，差距 < 0.05）
+    mid = va + vb
+    mid = mid / np.linalg.norm(mid)
+
+    class MidModel(FakeModels):
+        def embed(self, image, face):
+            return mid, crop
+
+    cfg = {**CFG, "match_threshold": 0.42, "centroid_threshold": 0.34, "match_margin": 0.05, "confirm_hits": 1}
+    ident = FaceIdentifier(cfg, store, models_factory=MidModel)
+    p = see(ident, 3, 2000.0)
+    assert p.face_id is None
+    assert len(store.list_people()) == 2  # 沒硬猜，也沒多建 P003
+
+
+def test_multiframe_confirm_hits_and_strict_auto_learn(tmp_path):
+    """confirm_hits=2 需兩次一致才鎖定；已認出後只有高相似度且清晰的臉才自動補存。"""
+    events = EventStore(tmp_path / "d")
+    store = FaceStore(events)
+    sharp_crop = np.zeros((112, 112, 3), np.uint8)
+    sharp_crop[::2, ::2] = 255  # 棋盤紋理，高銳利度
+    blur_crop = np.full((112, 112, 3), 120, np.uint8)  # 銳利度 = 0
+
+    base = unit(30)
+    other = unit(31)
+    # 造一個相似度剛好 ~0.48 的邊界臉（達 match_threshold 0.42，但低於 learn_threshold 0.56）
+    borderline = 0.48 * base + 0.877 * other
+    borderline = borderline / np.linalg.norm(borderline)
+
+    pid, _ = store.create_person(1000.0)
+    store.add_sample(pid, 1000.0, 0.9, base, sharp_crop)
+    store.add_sample(pid, 1001.0, 0.9, base, sharp_crop)
+
+    class StepModel(FakeModels):
+        def __init__(self):
+            super().__init__()
+            self.vec = borderline
+            self.crop = sharp_crop
+
+        def embed(self, image, face):
+            return self.vec, self.crop
+
+    m = StepModel()
+    cfg = {
+        **CFG,
+        "min_face_px": 20,
+        "min_quality": 0.2,
+        "min_sharpness": 0.0,
+        "match_threshold": 0.42,
+        "centroid_threshold": 0.34,
+        "confirm_hits": 2,
+        "learn_threshold": 0.56,
+        "learn_centroid_threshold": 0.50,
+        "learn_min_quality": 0.5,
+        "learn_min_face_px": 25,
+        "learn_min_sharpness": 10.0,
+    }
+    ident = FaceIdentifier(cfg, store, models_factory=lambda: m)
+
+    # 第 1 幀：僅累積 1 票，尚未鎖定
+    assert see(ident, 1, 2000.0).face_id is None
+    # 第 2 幀：湊滿 2 票鎖定 P001，但因僅 0.48 低於自動補存門檻 0.56，不新增樣本
+    p = see(ident, 1, 2001.0)
+    assert p.face_id == pid
+    assert store.list_people()[0]["samples"] == 2
+
+    # 已認出狀態：給一張模糊的高相似度臉（sharpness=0 < 10）→ 仍不補存
+    m.vec = base
+    m.crop = blur_crop
+    see(ident, 1, 2020.0)
+    assert store.list_people()[0]["samples"] == 2
+
+    # 給一張清晰且高相似度的臉 → 通過嚴格門檻，自動補存成第 3 張
+    m.crop = sharp_crop
+    see(ident, 1, 2040.0)
+    assert store.list_people()[0]["samples"] == 3
+
+
+def test_face_quality_rejects_extreme_pitch():
+    """嚴重低頭（鼻子擠到嘴線附近）應被 face_quality 濾掉。"""
+    from vision.faces import face_quality
+
+    normal = np.array([10, 10, 60, 60, 25, 30, 55, 30, 40, 45, 28, 60, 52, 60, 0.95], np.float32)
+    looking_down = np.array([10, 10, 60, 60, 25, 30, 55, 30, 40, 59, 28, 60, 52, 60, 0.95], np.float32)
+    assert face_quality(normal, 28) > 0.5
+    assert face_quality(looking_down, 28) == 0.0
+
+
+def test_auto_reembed_on_dimension_upgrade_and_outlier_flag(tmp_path):
+    """舊資料庫 128 維遇到 512 維模型會自動重算；list_samples 正確標出離群樣本。"""
+    import cv2
+
+    events = EventStore(tmp_path / "d")
+    store = FaceStore(events)
+    # 寫入 4 張亮圖（代表 A）+ 1 張暗圖（代表混入的 B），先以舊 128 維儲存
+    pid, _ = store.create_person(1000.0)
+    bright = np.full((112, 112, 3), 220, np.uint8)
+    dark = np.full((112, 112, 3), 20, np.uint8)
+    for i in range(4):
+        store.add_sample(pid, 1000.0 + i, 0.9, unit(1), bright)
+    store.add_sample(pid, 1009.0, 0.85, unit(2), dark)
+    assert store.embedding_dims() == {128}
+
+    v512_a = np.random.default_rng(100).normal(size=512).astype(np.float32)
+    v512_a /= np.linalg.norm(v512_a)
+    v512_b = np.random.default_rng(200).normal(size=512).astype(np.float32)
+    v512_b /= np.linalg.norm(v512_b)
+
+    class Model512(FakeModels):
+        embedding_dim = 512
+
+        def embed_crop(self, crop: np.ndarray) -> np.ndarray:
+            return v512_a if float(crop.mean()) > 100 else v512_b
+
+        def embed(self, image, face):
+            return v512_a, bright
+
+    ident = FaceIdentifier(CFG, store, models_factory=Model512)
+    p = see(ident, 1, 2000.0)
+    assert store.embedding_dims() == {512}
+    assert p.face_id == pid
+
+    samples = store.list_samples(pid)
+    assert samples is not None and len(samples) == 5
+    outliers = [s for s in samples if s["outlier"]]
+    assert len(outliers) == 1
+    assert outliers[0]["centroid_sim"] < 0.35
+
+
+def test_capture_skips_embed_crop_when_blurry_and_api_blocks_model_dir(tmp_path):
+    """對齊後若銳利度不足，應在呼叫昂貴的 embed_crop 之前直接略過；API 禁止改 model_dir。"""
+    import yaml
+    from fastapi.testclient import TestClient
+
+    from api.main import create_app
+    from config import Config
+    from vision.pipeline import Pipeline
+
+    events = EventStore(tmp_path / "d")
+    store = FaceStore(events)
+    embed_calls = 0
+
+    class AlignSplitModel(FakeModels):
+        embedding_dim = 128
+
+        def align(self, image, face):
+            return np.full((112, 112, 3), 120, np.uint8)  # 銳利度 0
+
+        def embed_crop(self, crop):
+            nonlocal embed_calls
+            embed_calls += 1
+            return unit(1)
+
+    cfg_blur = {**CFG, "min_sharpness": 10.0}
+    ident = FaceIdentifier(cfg_blur, store, models_factory=AlignSplitModel)
+    assert ident._capture(IMAGE, person(upright(), number=1)) is None
+    assert embed_calls == 0
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump({"data_dir": str(tmp_path / "data"), "faces": {"enabled": False}, "gesture": {"enabled": False}}),
+        encoding="utf-8",
+    )
+    cfg = Config(cfg_path)
+    pipe = Pipeline(cfg, EventStore(cfg.data_dir()))
+    client = TestClient(create_app(cfg, pipe, autostart=False, password="pw"))
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+    assert client.put("/api/config", json={"faces": {"model_dir": "/tmp/evil"}}).status_code == 400
+    assert client.put("/api/config", json={"gesture": {"model_dir": "/tmp/evil"}}).status_code == 400
+    # 設定頁儲存時會送回整份設定，未變動的 model_dir 不應擋下儲存
+    whole = {k: v for k, v in client.get("/api/config").json().items() if k not in ("data_dir", "web")}
+    assert client.put("/api/config", json=whole).status_code == 200
+    assert client.put("/api/config", json={"faces": {"recognizer": "unknown"}}).status_code == 400
+    assert client.put("/api/config", json={"gesture": "not-a-dict"}).status_code == 400

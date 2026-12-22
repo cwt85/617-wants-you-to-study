@@ -102,6 +102,34 @@ class ZoneEventRow(Base):
         }
 
 
+class OccupancyBase(Base):
+    """場域人數的起算點：場域人數 = count + carry + 之後進場 − 之後離場。
+
+    第一筆是系統建立的起點，其餘是網頁上的手動修正。復原只標記 undone_at，紀錄不刪除。
+    """
+
+    __tablename__ = "occupancy_bases"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    manual: Mapped[bool] = mapped_column(Boolean, default=True)
+    before: Mapped[int] = mapped_column(Integer, default=0)  # 修正前的場域人數
+    count: Mapped[int] = mapped_column(Integer, default=0)   # 修正後的場域人數
+    carry: Mapped[int] = mapped_column(Integer, default=0)   # 已被自動清理的進出事件淨人數
+    note: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    undone_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "at": iso_utc(self.at),
+            "before": self.before,
+            "count": self.count,
+            "note": self.note,
+            "undone_at": iso_utc(self.undone_at),
+        }
+
+
 class EventStore:
     """所有資料庫與截圖操作都經過這裡；分析執行緒與 API 執行緒共用，所以加鎖。"""
 
@@ -112,8 +140,11 @@ class EventStore:
         db_path = self.data_dir / "events.db"
         self.engine = create_engine(
             f"sqlite:///{db_path.as_posix()}",
-            connect_args={"check_same_thread": False},  # 允許跨執行緒使用
+            connect_args={"check_same_thread": False, "timeout": 15.0},  # 允許跨執行緒使用並避免鎖定逾時
         )
+        with self.engine.begin() as conn:
+            conn.execute(text("PRAGMA journal_mode=WAL"))
+            conn.execute(text("PRAGMA busy_timeout=15000"))
         Base.metadata.create_all(self.engine)
         self._migrate()
         self._session = sessionmaker(self.engine, expire_on_commit=False)
@@ -223,6 +254,9 @@ class EventStore:
                     s.delete(row)
                     deleted_events += 1
                 old_zones = s.scalars(select(ZoneEventRow).where(ZoneEventRow.at < ev_cutoff)).all()
+                # 刪除進出事件前，先把淨人數併入起算點，場域人數才不會因清理而改變
+                for base in s.scalars(select(OccupancyBase)):
+                    base.carry += sum(1 if z.direction == "in" else -1 for z in old_zones if z.at > base.at)
                 for row in old_zones:
                     if row.snapshot:
                         snaps_to_unlink.append(row.snapshot)
@@ -442,6 +476,60 @@ class EventStore:
             ) or 0
         counts = {d: c for d, c in rows}
         return {"in": counts.get("in", 0), "out": counts.get("out", 0), "intrusions": intrusions}
+
+    # ---------- 場域人數 ----------
+    def init_occupancy(self, since: datetime) -> None:
+        """第一次使用時建立起算點：從 since 起累計。已有起算點就不動。"""
+        with self._lock, self._session() as s:
+            if s.scalar(select(func.count()).select_from(OccupancyBase)):
+                return
+            s.add(OccupancyBase(at=since.astimezone(timezone.utc).replace(tzinfo=None), manual=False))
+            s.commit()
+
+    @staticmethod
+    def _active_base(s: Session) -> OccupancyBase | None:
+        return s.scalars(select(OccupancyBase).where(OccupancyBase.undone_at.is_(None))
+                         .order_by(OccupancyBase.id.desc()).limit(1)).first()
+
+    def _occupancy(self, s: Session) -> int:
+        base = self._active_base(s)
+        q = select(ZoneEventRow.direction, func.count()).group_by(ZoneEventRow.direction)
+        if base is not None:
+            q = q.where(ZoneEventRow.at > base.at)
+        counts = {d: c for d, c in s.execute(q).all()}
+        start = base.count + base.carry if base is not None else 0
+        return start + counts.get("in", 0) - counts.get("out", 0)
+
+    def occupancy(self) -> int:
+        """場域人數，跨日與重新啟動都延續；漏算時可能是負數。"""
+        with self._session() as s:
+            return self._occupancy(s)
+
+    def correct_occupancy(self, count: int, *, ts: float, note: str | None = None) -> dict:
+        """把場域人數改成 count，之後的進出從這個數字加減。進出事件不變。"""
+        with self._lock, self._session() as s:
+            row = OccupancyBase(at=_utc_naive(ts), manual=True, before=self._occupancy(s), count=count,
+                                note=(note or "").strip() or None)
+            s.add(row)
+            s.commit()
+            return row.to_dict()
+
+    def undo_occupancy(self, base_id: int, *, ts: float) -> dict | None:
+        """復原最近一次有效的手動修正；不是最近一次就回傳 None。"""
+        with self._lock, self._session() as s:
+            row = self._active_base(s)
+            if row is None or not row.manual or row.id != base_id:
+                return None
+            row.undone_at = _utc_naive(ts)
+            s.commit()
+            return row.to_dict()
+
+    def list_occupancy_corrections(self, *, limit: int = 50, offset: int = 0) -> tuple[int, list[dict]]:
+        with self._session() as s:
+            q = select(OccupancyBase).where(OccupancyBase.manual.is_(True))
+            total = s.scalar(select(func.count()).select_from(q.subquery())) or 0
+            rows = s.scalars(q.order_by(OccupancyBase.id.desc()).limit(limit).offset(offset)).all()
+            return total, [r.to_dict() for r in rows]
 
     # ---------- 事件與人臉歸人的連結 ----------
     def link_face(self, person_no: int, since: datetime, face_person_id: int, display: str) -> None:

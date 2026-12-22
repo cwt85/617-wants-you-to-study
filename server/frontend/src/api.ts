@@ -6,11 +6,35 @@ export interface LivePerson {
   number: number;
   label: string;
   name: string | null;
+  named?: boolean;
   face_id: number | null;
   box: [number, number, number, number];
   behaviors: Partial<Record<BehaviorCode, number>>; // 行為代號 → 已持續秒數
   activity?: string | null;
   activity_detail?: string | null;
+  empty?: boolean; // 框裡沒有人（空椅子、衣物、雜物）
+  gesture?: string | null;
+  gesture_hold_s?: number;
+  gesture_status?: "holding" | "door_open" | "unnamed" | null;
+}
+
+export interface GestureState {
+  enabled: boolean;
+  show_skeleton: boolean;
+  require_named_face: boolean;
+  unlock_door: boolean;
+  door_open: boolean;
+  door_open_by: string | null;
+  door_open_at: string | null;
+  door_open_remaining_s: number;
+  hands_detected: number;
+  middle_finger_detected: boolean;
+  recent: {
+    at: string;
+    person_no: number;
+    person_name: string;
+    face_id: number | null;
+  }[];
 }
 
 export interface LiveState {
@@ -21,10 +45,11 @@ export interface LiveState {
   behavior_names: Record<BehaviorCode, string>;
   thresholds: Partial<Record<BehaviorCode, number>>;
   counts_today: { in: number; out: number; intrusions: number };
-  occupancy: number; // 場域人數 = 今日進場 − 離場
+  occupancy: number; // 場域人數，跨日延續；漏算時可能是負數
   zone_enabled: boolean;
   vlm_enabled: boolean;
   telegram_enabled: boolean;
+  gesture?: GestureState;
   source_type: string;
   source_connected: boolean | null;
   error: string | null;
@@ -62,8 +87,27 @@ export interface ZoneEvent {
   feedback_note?: string | null;
 }
 
+export interface OccupancyCorrection {
+  id: number;
+  at: string;
+  before: number;
+  count: number;
+  note: string | null;
+  undone_at: string | null;
+}
+
 export interface FacePhoto {
   id: number;
+  image: string;
+}
+
+export interface FaceSampleItem {
+  id: number;
+  person_id: number;
+  at: string;
+  quality: number;
+  centroid_sim?: number | null;
+  outlier?: boolean;
   image: string;
 }
 
@@ -73,9 +117,17 @@ export interface FacePerson {
   name: string | null;
   display: string; // 有名字用名字，否則用代號
   samples: number;
+  telegram: string | null; // 配對的 Telegram 帳號
   created_at: string;
   last_seen: string | null;
   photos: FacePhoto[];
+}
+
+export interface TelegramGroup {
+  chat_id: number;
+  title: string | null;
+  enabled: boolean;
+  photos: boolean;
 }
 
 export interface Page<T> {
@@ -138,12 +190,48 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
+  occupancyCorrections: (limit = 20) =>
+    request<Page<OccupancyCorrection>>(`/api/occupancy/corrections?limit=${limit}`),
+  correctOccupancy: (count: number, note?: string) =>
+    request<OccupancyCorrection>("/api/occupancy/corrections", postJson({ count, note: note?.trim() || null })),
+  undoOccupancyCorrection: (id: number) =>
+    request<OccupancyCorrection>(`/api/occupancy/corrections/${id}/undo`, { method: "POST" }),
   faces: () => request<{ enabled: boolean; items: FacePerson[] }>("/api/faces"),
+  faceSamples: (personId: number) =>
+    request<{ person_id: number; items: FaceSampleItem[] }>(`/api/faces/${personId}/samples`),
+  splitFaceSamples: (sampleIds: number[], name?: string) =>
+    request<{
+      ok: boolean;
+      person: { id: number; code: string; name: string | null; display: string; moved: number };
+    }>("/api/faces/samples/split", postJson({ sample_ids: sampleIds, name: name?.trim() || null })),
+  moveFaceSamples: (sampleIds: number[], targetId: number) =>
+    request<{ ok: boolean; moved: number }>(
+      "/api/faces/samples/move",
+      postJson({ sample_ids: sampleIds, target_id: targetId }),
+    ),
+  deleteFaceSamples: (sampleIds: number[]) =>
+    request<{ ok: boolean; deleted: number }>(
+      "/api/faces/samples/delete",
+      postJson({ sample_ids: sampleIds }),
+    ),
   renameFace: (id: number, name: string) =>
     request<{ ok: boolean }>(`/api/faces/${id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name }),
+    }),
+  setFaceTelegram: (id: number, username: string) =>
+    request<{ telegram: string | null }>(`/api/faces/${id}/telegram`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username }),
+    }),
+  telegramGroups: () => request<{ items: TelegramGroup[] }>("/api/telegram/groups"),
+  updateTelegramGroup: (chatId: number, patch: { enabled?: boolean; photos?: boolean }) =>
+    request<TelegramGroup>(`/api/telegram/groups/${chatId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
     }),
   mergeFaces: (target: number, sources: number[]) => request<{ ok: boolean }>("/api/faces/merge", postJson({ target, sources })),
   deleteFace: (id: number) => request<{ ok: boolean }>(`/api/faces/${id}`, { method: "DELETE" }),

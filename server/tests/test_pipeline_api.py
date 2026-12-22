@@ -66,6 +66,7 @@ def setup(tmp_path):
         yaml.safe_dump({
             "data_dir": str(tmp_path / "data"),
             "faces": {"enabled": False},
+            "gesture": {"enabled": False},
             "behaviors": {"B0_slacking": None, "B1_phone": 10},
         }),
         encoding="utf-8",
@@ -251,3 +252,44 @@ def test_posture_change_stops_b0_timer(tmp_path):
     pipe.process(Frame(image=img, timestamp=1003.2))
     assert vlm.invalidated == 1
     assert vlm.answered_at is None
+
+
+def test_alert_requires_recognized_face(setup):
+    """認出臉才計時與警報，沒命名的代號也算；沒認出臉只顯示描述。"""
+    cfg, store, pipe = setup
+    cfg.update({"faces": {"enabled": True}})
+    face = {"id": None}
+
+    def identify(image, people, now):
+        for p in people:
+            p.face_id = face["id"]
+            p.name = f"P{face['id']:03d}" if face["id"] else None
+
+    pipe.faces.identify = identify
+    assert feed(pipe, 20) == []
+    state = pipe.state()["people"][0]
+    assert state["behaviors"] == {} and state["activity"] == "滑手機"
+    assert store.list_behaviors()[0] == 0
+
+    face["id"] = 7
+    events = feed(pipe, 12, start=1_800_000_020.0)
+    assert [e.action.value for e in events] == ["trigger"]
+    assert store.list_behaviors()[1][0]["person_name"] == "P007"
+
+    client = TestClient(create_app(cfg, pipe, autostart=False, password="pw"))
+    client.post("/api/login", json={"password": "pw"})
+    assert client.put("/api/config", json={"alerts": {"require_face": "yes"}}).status_code == 400
+
+
+@pytest.mark.parametrize("result", [
+    VlmResult("empty", "無人", 0.0),
+    VlmResult("phone", "滑手機", 0.0, confirmed=False),
+])
+def test_empty_box_or_single_answer_never_alerts(setup, result):
+    from dataclasses import replace
+
+    _, store, pipe = setup
+    pipe.vlm.get = lambda number, now: replace(result, timestamp=now)
+    assert feed(pipe, 20) == []
+    assert store.list_behaviors()[0] == 0
+    assert pipe.state()["people"][0]["empty"] is (result.activity == "empty")

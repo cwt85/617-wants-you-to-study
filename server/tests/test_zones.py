@@ -6,6 +6,7 @@ from conftest import person, upright
 
 from vision.track import Disappeared
 from vision.zones import (
+    DoorSensor,
     DoorApiSwipeSource,
     EntranceCounter,
     EntryFrameBuffer,
@@ -18,7 +19,7 @@ from vision.zones import (
 )
 
 SIZE = (1000, 1000)
-ENTRANCE = [[0.0, 0.0], [0.2, 0.0], [0.2, 0.2], [0.0, 0.2]]  # 左上角 200x200 是入口區
+ENTRANCE = [[0.7, 0.2], [0.9, 0.2], [0.9, 0.9], [0.7, 0.9]]  # 開門時門板出現的牆面
 
 
 def at(number, cx, cy):
@@ -31,28 +32,75 @@ def test_point_in_polygon():
     assert not point_in_polygon(1.5, 0.5, sq)
 
 
-def test_enter_counted_once():
+def test_enter_counted_once_when_door_open():
     c = EntranceCounter(ENTRANCE)
-    assert c.update([at(1, 100, 100)], [], SIZE, 0) == []        # 出現在入口區
-    events = c.update([at(1, 500, 500)], [], SIZE, 1)             # 走進室內
+    c.update([], [], SIZE, 0, door_open=True)
+    assert c.update([at(1, 750, 500)], [], SIZE, 1, door_open=True) == []  # 單張不算，避免誤偵測
+    events = c.update([at(1, 600, 500)], [], SIZE, 2)
     assert [(e.direction, e.number) for e in events] == [("in", 1)]
-    c.update([at(1, 100, 100)], [], SIZE, 2)                      # 在邊界來回
-    assert c.update([at(1, 500, 500)], [], SIZE, 3) == []         # 不重複計數
+    assert c.update([at(1, 750, 500)], [], SIZE, 3, door_open=True) == []
+    assert c.update([at(1, 300, 500)], [], SIZE, 4) == []
     assert c.count_in == 1
 
 
-def test_exit_when_disappears_in_entrance():
+def test_exit_when_disappears_with_door_open():
     c = EntranceCounter(ENTRANCE)
-    c.update([at(1, 500, 500)], [], SIZE, 0)                      # 在室內
-    c.update([at(1, 100, 100)], [], SIZE, 1)                      # 走到入口區
-    events = c.update([], [Disappeared(1, (100, 100), 1)], SIZE, 5)
+    c.update([at(1, 200, 500)], [], SIZE, 0)
+    c.update([at(1, 750, 500)], [], SIZE, 5)
+    c.update([], [], SIZE, 7, door_open=True)                    # 人先被擋住，門才打開
+    events = c.update([], [Disappeared(1, (750, 500), 5)], SIZE, 16)
     assert [(e.direction, e.number) for e in events] == [("out", 1)]
 
 
-def test_disappear_indoor_is_not_exit():
+def test_walking_past_closed_door_is_ignored():
+    """關著門時在門邊出現或消失（例如走過門前的室內地板）都不計數。"""
     c = EntranceCounter(ENTRANCE)
-    c.update([at(1, 500, 500)], [], SIZE, 0)
-    assert c.update([], [Disappeared(1, (500, 500), 0)], SIZE, 5) == []
+    c.update([at(1, 850, 850)], [], SIZE, 0)
+    c.update([at(1, 850, 850)], [], SIZE, 1)
+    assert c.update([], [Disappeared(1, (850, 850), 1)], SIZE, 12) == []
+    assert (c.count_in, c.count_out) == (0, 0)
+
+
+def test_far_from_door_is_ignored_even_when_open():
+    c = EntranceCounter(ENTRANCE)
+    c.update([at(1, 100, 500)], [], SIZE, 0, door_open=True)
+    c.update([at(1, 100, 500)], [], SIZE, 1, door_open=True)
+    assert c.update([], [Disappeared(1, (100, 500), 1)], SIZE, 12) == []
+    assert (c.count_in, c.count_out) == (0, 0)
+
+
+def test_open_door_with_new_track_long_after_closing_is_ignored():
+    c = EntranceCounter(ENTRANCE)
+    c.update([], [], SIZE, 0, door_open=True)
+    c.update([at(1, 750, 500)], [], SIZE, 10)
+    assert c.update([at(1, 750, 500)], [], SIZE, 11) == []
+
+
+def test_exit_without_entry_is_still_counted():
+    c = EntranceCounter(ENTRANCE)
+    c.update([at(1, 300, 500)], [], SIZE, 0)
+    c.update([at(1, 750, 500)], [], SIZE, 1, door_open=True)
+    c.update([], [Disappeared(1, (750, 500), 1)], SIZE, 12)
+    assert (c.count_in, c.count_out) == (0, 1)
+
+
+def test_door_sensor_open_close_and_person_masked():
+    wall = np.full((1000, 1000, 3), 200, np.uint8)
+    door = wall.copy()
+    for x in range(700, 900, 30):
+        cv2.rectangle(door, (x, 200), (x + 12, 900), (40, 60, 40), -1)
+    s = DoorSensor()
+    poly = [tuple(p) for p in ENTRANCE]
+    assert s.update(wall, [], poly, 0) is False
+    assert s.update(door, [], poly, 1) is True
+    assert s.update(wall, [], poly, 2) is False
+    # 人站在牆前造成的邊緣不算開門
+    blocked = wall.copy()
+    for x in range(720, 800, 20):
+        cv2.rectangle(blocked, (x, 250), (x + 8, 640), (0, 0, 0), -1)
+    who = person(upright(), track_id=1, number=1, box=(700, 240, 810, 650))
+    assert s.update(blocked, [who], poly, 3) is False
+    assert s.update(blocked, [], poly, 4) is False  # 漏偵測一張仍記得人框
 
 
 def test_disabled_without_polygon():
@@ -77,24 +125,6 @@ def test_swipe_matches_entry(tmp_path):
     d.add_entry(ZoneEvent("in", 2, 101.0))  # 跟在後面進來，同一張卡只能抵一次
     result = d.check(120)
     assert [e.number for e in result] == [2]
-
-
-def test_right_edge_strip_occupancy():
-    """入口區設成畫面右側直條：從右邊進來 +1，往右邊出去 −1，可以是負數。"""
-    c = EntranceCounter([[0.85, 0.0], [1.0, 0.0], [1.0, 1.0], [0.85, 1.0]])
-    c.update([at(1, 950, 500)], [], SIZE, 0)                      # 從右邊進畫面
-    c.update([at(1, 600, 500)], [], SIZE, 1)                      # 往左走進室內
-    assert c.occupancy == 1
-
-    c.update([at(2, 400, 500)], [], SIZE, 2)                      # 原本就在室內的人
-    c.update([at(2, 950, 500)], [], SIZE, 3)                      # 走到右邊
-    c.update([], [Disappeared(2, (950, 500), 3)], SIZE, 6)        # 從右邊離開
-    assert c.occupancy == 0
-
-    c.update([at(3, 300, 500)], [], SIZE, 7)
-    c.update([at(3, 960, 500)], [], SIZE, 8)
-    c.update([], [Disappeared(3, (960, 500), 8)], SIZE, 11)
-    assert c.occupancy == -1
 
 
 def test_entry_frame_buffer_picks_two_sharp_spaced_frames():

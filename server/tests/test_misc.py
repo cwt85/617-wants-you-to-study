@@ -22,13 +22,78 @@ def test_extract_jpegs_across_chunks():
     assert found == [jpg1, jpg2]
 
 
+def _answer(person="yes", slacking="no", doing="看書"):
+    return {"seen": "x", "person": person, "slacking": slacking, "doing": doing}
+
+
 def test_parse_vlm_response():
-    text = '```json\n{"#3": {"activity": "phone", "detail": "靠在椅背上用手機看影片"}, "#5": {"activity": "dance"}}\n```'
-    assert parse_response(text) == {3: ("phone", "靠在椅背上用手機看影片"), 5: ("other", "")}
+    import json
+
+    data = {
+        "#1": _answer(doing="使用电脑"),
+        "#2": _answer(slacking="yes", doing="坐著休息"),
+        "#3": _answer(slacking="yes", doing="滑手機"),
+        "#4": _answer(slacking="yes", doing="摺紙飛機"),
+        "#5": _answer(person="no", slacking="yes", doing="仰躺"),
+        "#6": _answer(person="unsure", slacking="yes", doing="看不清"),
+        "#7": _answer(slacking="unsure", doing="坐著"),
+        "#8": {"doing": "滑手機"},
+    }
+    assert parse_response(f"```json\n{json.dumps(data, ensure_ascii=False)}\n```") == {
+        1: ("working", "使用電腦"),
+        2: ("idle_at_computer", "坐著休息"),
+        3: ("phone", "滑手機"),
+        4: ("slacking", "摺紙飛機"),
+        5: ("empty", "無人"),
+        6: ("other", "看不清"),
+        7: ("other", "坐著"),
+        8: ("other", "滑手機"),
+    }
     assert parse_response("模型掛了") == {}
     # 嚴格鍵名：不應把 "#1, #2" 誤拼成 #12，且能容忍前後多個大括號
-    weird = '備註 {忽略} 結果如下 {"#1, #2": {"activity": "phone", "detail": "x"}, "#4": {"activity": "lying", "detail": "躺著"}}'
+    weird = "備註 {忽略} 結果如下 " + json.dumps({"#1, #2": _answer(), "#4": _answer(slacking="yes", doing="躺著")})
     assert parse_response(weird) == {4: ("lying", "躺著")}
+
+
+def test_vlm_slacking_needs_two_consecutive_answers():
+    from vision.vlm import VlmDescriber
+
+    vlm = VlmDescriber({"enabled": True, "result_ttl_seconds": 30}, api_key=None)
+    img = np.zeros((10, 10, 3), dtype=np.uint8)
+
+    def answer(activity, ts):
+        vlm._request = lambda images, prompt: {1: (activity, "x")}  # type: ignore[method-assign]
+        vlm._busy.acquire()
+        vlm._run([img], img, ts=ts, submitted={1})
+        return vlm.get(1, now=ts).confirmed
+
+    assert answer("phone", 0.0) is False
+    assert answer("lying", 8.0) is True      # 描述不同，但連續兩次都在摸魚
+    assert answer("working", 16.0) is True
+    assert answer("phone", 24.0) is False    # 中間恢復正常，重新確認
+    assert answer("phone", 60.0) is False    # 上一次已過期
+    vlm.invalidate(1, now=61.0)
+    assert answer("phone", 62.0) is False    # 姿勢大變後重新確認
+
+
+def test_vlm_sends_full_image_and_crops():
+    import time
+
+    from vision.vlm import VlmDescriber
+
+    vlm = VlmDescriber({"enabled": True}, api_key=None)
+    sent = []
+    vlm._request = lambda images, prompt: sent.append((images, prompt)) or {}  # type: ignore[method-assign]
+    kp = np.zeros((17, 3), dtype=np.float32)
+    people = [Person(track_id=n, xyxy=(100.0 * n, 50.0, 100.0 * n + 80, 250.0), conf=0.9, keypoints=kp, number=n) for n in (1, 2)]
+    assert vlm.maybe_submit(np.zeros((480, 640, 3), dtype=np.uint8), people, now=0.0)
+    for _ in range(100):
+        if sent:
+            break
+        time.sleep(0.01)
+    images, prompt = sent[0]
+    assert len(images) == 3 and max(images[1].shape[:2]) == 640
+    assert "#1、#2" in prompt and "{crops}" not in prompt
 
 
 def test_vlm_invalidate_blocks_stale_async_response():
@@ -36,24 +101,24 @@ def test_vlm_invalidate_blocks_stale_async_response():
     from vision.vlm import VlmDescriber
 
     vlm = VlmDescriber({"enabled": True, "interval_seconds": 8, "result_ttl_seconds": 30}, api_key=None)
-    vlm._request = lambda img: {1: ("phone", "滑手機"), 99: ("lying", "幻覺")}  # type: ignore[method-assign]
+    vlm._request = lambda images, prompt: {1: ("phone", "滑手機"), 99: ("lying", "幻覺")}  # type: ignore[method-assign]
     vlm._busy.acquire()
     # 模擬 t=10 送出，t=12 姿勢大變撤銷 #1，接著 t=10 的回覆才剛回來
     vlm.invalidate(1, now=12.0)
     img = np.zeros((100, 100, 3), dtype=np.uint8)
-    vlm._run(img, img, ts=10.0, submitted={1})
+    vlm._run([img], img, ts=10.0, submitted={1})
     assert vlm.get(1, now=13.0) is None
     assert vlm.get(99, now=13.0) is None
     # 後續 t=15 的新回覆應正常生效（且仍忽略幻覺 #99）
     vlm._busy.acquire()
-    vlm._run(img, img, ts=15.0, submitted={1})
+    vlm._run([img], img, ts=15.0, submitted={1})
     r = vlm.get(1, now=16.0)
     assert r is not None and r.activity == "phone"
     assert vlm.get(99, now=16.0) is None
     # 同幀姿勢撤銷後立刻送出急件（ts == invalidated_at）：應正常生效，不被自己擋掉
     vlm.invalidate(1, now=20.0)
     vlm._busy.acquire()
-    vlm._run(img, img, ts=20.0, submitted={1})
+    vlm._run([img], img, ts=20.0, submitted={1})
     r2 = vlm.get(1, now=21.0)
     assert r2 is not None and r2.activity == "phone" and r2.timestamp == 20.0
 
@@ -179,7 +244,7 @@ def test_pipeline_idle_motion_gate_and_entrance_wakeup(tmp_path):
 
 
 def test_dark_mode_midnight_still_triggers_day_reset(tmp_path):
-    """半夜 00:00 關燈處於暗光模式時，跨日仍應觸發 _on_day_reset 歸零進出數與 VLM 狀態。"""
+    """半夜 00:00 關燈處於暗光模式時，跨日仍應觸發 _on_day_reset 歸零今日進出數與 VLM 狀態。"""
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
