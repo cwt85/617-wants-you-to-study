@@ -1,7 +1,7 @@
 """門禁 HTTP API 用戶端（規格 3.3）。
 
 以門禁的監視系統帳號（.env 的 DOOR_MONITOR_USERNAME 與 DOOR_MONITOR_SECRET）換取短效 token，
-查詢最近的開鎖時間與門是否常開，門禁允許時也能遠端開門。這個帳號查不到姓名、學號與卡號。
+查詢最近的開鎖時間與門是否常開，回報鏡頭看到的進出方向，門禁允許時也能遠端開門。這個帳號查不到姓名、學號與卡號。
 """
 
 from __future__ import annotations
@@ -103,9 +103,23 @@ class DoorClient:
 
     def recent_unlock_status(self, seconds: int = 120) -> tuple[bool, list[float]]:
         """回傳門是否常開，以及最近 seconds 秒內刷卡與遠端開鎖的 Unix 時間。"""
+        payload = self._recent_unlocks(seconds)
+        times = (_parse_ts(row.get("at")) for row in payload["unlocks"])
+        return bool(payload["door_unlocked"]), sorted(t for t in times if t is not None)
+
+    def recent_swipes(self, seconds: int = 120) -> list[tuple[int, float]]:
+        """最近 seconds 秒內刷卡的紀錄編號與 Unix 時間，不含遠端開鎖。"""
+        rows = ((row.get("id"), _parse_ts(row.get("at"))) for row in self._recent_unlocks(seconds)["unlocks"])
+        return [(i, t) for i, t in rows if i is not None and t is not None]
+
+    def report_direction(self, swipe_id: int, direction: str) -> None:
+        """回報一筆刷卡的實際方向（entry 或 exit），門禁會重算同一人之後的推斷。"""
+        resp = self._request(requests.put, f"/api/door/unlocks/{swipe_id}/direction", data={"direction": direction})
+        if resp.status_code != 200:
+            raise RuntimeError(f"門禁沒有接受方向：HTTP {resp.status_code}")
+
+    def _recent_unlocks(self, seconds: int) -> dict:
         resp = self._request(requests.get, "/api/door/recent-unlocks", params={"seconds": seconds})
         if resp.status_code != 200:
             raise RuntimeError(f"查詢門禁開鎖時間失敗：HTTP {resp.status_code}")
-        payload = resp.json()
-        times = (_parse_ts(row.get("at")) for row in payload["unlocks"])
-        return bool(payload["door_unlocked"]), sorted(t for t in times if t is not None)
+        return resp.json()

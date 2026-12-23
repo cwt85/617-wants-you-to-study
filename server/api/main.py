@@ -497,6 +497,10 @@ def _validate(patch: dict, merged: dict | None = None, old: dict | None = None) 
             val = faces_cfg[key]
             if not _is_finite_num(val) or val < 0:
                 raise HTTPException(400, f"faces.{key} 必須是非負數字")
+    door_cfg = _require_dict(patch, "door_api")
+    if "report_direction" in door_cfg and not isinstance(door_cfg["report_direction"], bool):
+        raise HTTPException(400, "door_api.report_direction 必須是布林值")
+
     gesture_cfg = _require_dict(patch, "gesture")
     if _model_dir_changed(gesture_cfg, old, "gesture"):
         raise HTTPException(400, "gesture.model_dir 不能從網頁修改")

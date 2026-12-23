@@ -459,6 +459,11 @@ export default function SettingsPage() {
             onChange={(v) => set(["zones", "intrusion_alert"], v)}
           />
           <SwitchRow
+            label="回報鏡頭看到的進出方向給門禁（改正門禁猜的方向；需接上門禁系統）"
+            value={!!cfg.door_api?.report_direction}
+            onChange={(v) => set(["door_api", "report_direction"], v)}
+          />
+          <SwitchRow
             label="中指手勢實際開門（關閉時只在網頁顯示；需接上門禁系統）"
             value={!!cfg.gesture?.unlock_door}
             onChange={(v) => set(["gesture", "unlock_door"], v)}

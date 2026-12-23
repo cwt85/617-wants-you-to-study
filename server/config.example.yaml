@@ -145,6 +145,7 @@ schedule:
 door_api:
   enabled: false
   base_url: http://<door>:<port>  # 監視系統帳號設在 .env 的 DOOR_MONITOR_USERNAME 與 DOOR_MONITOR_SECRET
+  report_direction: false    # true = 把鏡頭看到的進出方向回報門禁，改正門禁猜的方向；false = 只寫進記錄
 
 health:
   enabled: true                # 系統異常／斷線／磁碟空間不足時發通知（可選設 TELEGRAM_ADMIN_CHAT_ID）

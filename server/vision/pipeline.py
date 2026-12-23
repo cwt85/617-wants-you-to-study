@@ -45,6 +45,7 @@ from .track import DailyNumberer
 from .types import Box, Frame, Person, format_duration
 from .vlm import ACTIVITY_LABELS, EMPTY, WHITELIST_ACTIVITIES, VlmDescriber
 from .zones import DoorSensor, EntranceCounter, EntryFrameBuffer, IntrusionDetector, create_swipe_source
+from .zones.direction import DirectionReporter
 from .zones.passages import Passage, PassageEvent, PassageRecorder
 
 log = logging.getLogger(__name__)
@@ -104,6 +105,7 @@ class Pipeline:
         self.counter = EntranceCounter(cfg.get("zones.entrance"))
         self.door_sensor = DoorSensor()
         self.passages = PassageRecorder()
+        self.directions = DirectionReporter()
         # 重新啟動後接續今天的進出數；場域人數由資料庫計算，跨日也延續
         today = self.store.zone_counts(self._midnight())
         self.counter.count_in, self.counter.count_out = today["in"], today["out"]
@@ -777,6 +779,8 @@ class Pipeline:
             photos=[(s.timestamp, s.jpeg) for s in self.passages.pick_shots(p)],
         )
         log.info("開門 %.0f 秒，進 %d 出 %d", p.last_open - p.opened_at, p.count("in"), p.count("out"))
+        self.directions.submit(getattr(self.intrusion.source, "client", None), p,
+                               bool(self.cfg.get("door_api.report_direction", False)))
 
     # ---------- 畫面標註與發布 ----------
     def render(

@@ -105,6 +105,10 @@
   - `none`：未串接（所有進場皆判為無刷卡紀錄；離場不檢查，也不因此列為待確認）。
   - `file`：讀取模擬刷卡檔（每行一筆 ISO 8601 時間，檔案異動時自動重讀，供開發與 DEMO 使用）。
   - `door_api`：以門禁的監視系統帳號（`.env` 之 `DOOR_MONITOR_USERNAME` 與 `DOOR_MONITOR_SECRET`）向 `POST /auth/token` 換取短效 token，再呼叫 `GET /api/door/recent-unlocks?seconds=120`，取得 `door_unlocked`（是否常開）與刷卡／遠端開門時間戳（不含個資，不需管理員權限）；帳號未設定時視同未串接，查詢失敗時保留待判定的進出並重試；當 `door_unlocked` 為 `true` 時自動放行不誤報闖空門。
+- **回報進出方向**：門禁只有一台讀卡機，方向照上一次刷卡交替推斷，漏刷後會一路相反。
+  - 每次開門結案後，把開門前 `10` 秒到最後一次進出之間的刷卡，以 `PUT /api/door/unlocks/{id}/direction` 回報為鏡頭看到的方向；同一人連刷時每一筆都回報。
+  - 同一次開門有進也有出、沒有人進出或畫面太暗時不回報。
+  - `door_api.report_direction` 預設關閉，只把判定寫進伺服器記錄。
 - **中指開門**：認出臉且已命名的人比中指 `gesture.hold_seconds`（預設 `0.4` 秒）後觸發，冷卻 `8` 秒。
   - `gesture.unlock_door` 預設關閉，只在網頁顯示；開啟後呼叫門禁 `POST /api/door/unlock`，原因附上觸發者名稱。
   - 門禁端須以 `allow-unlock` 開放此帳號開門；沒有命名的人一律不開門。
