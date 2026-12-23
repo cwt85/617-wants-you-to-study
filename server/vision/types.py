@@ -53,6 +53,7 @@ class Person:
     face_id: int | None = None         # 人臉代號在資料庫的 id
     named: bool = False                # 是否已設定自訂姓名（非系統自動代號 P001）
     face_verified: bool = False        # 剛剛才用臉確認過是 name 本人；交錯或跟丟後要重新確認
+    uncertain: bool = False            # 交錯、換追蹤編號或短暫消失後還沒看到臉，name 可能不是本人
     behaviors: dict[str, float] = field(default_factory=dict)  # 目前成立的行為 → 已持續秒數
 
     @property
@@ -62,10 +63,18 @@ class Person:
 
     @property
     def label(self) -> str:
-        """畫面上顯示的名稱：有名字用名字，否則用 #編號。"""
-        if self.name:
+        """警報與紀錄用的名稱：確定是誰才用名字，否則用 #編號。"""
+        if self.name and not self.uncertain:
             return self.name
         return f"#{self.number}" if self.number is not None else f"t{self.track_id}"
+
+    @property
+    def sure_name(self) -> str | None:
+        return None if self.uncertain else self.name
+
+    @property
+    def sure_face_id(self) -> int | None:
+        return None if self.uncertain else self.face_id
 
 
 # ---------- 時間工具 ----------

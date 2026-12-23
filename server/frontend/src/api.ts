@@ -7,6 +7,7 @@ export interface LivePerson {
   label: string;
   name: string | null;
   named?: boolean;
+  uncertain?: boolean; // 交錯或短暫消失後還沒看到臉，名字可能不是本人
   face_id: number | null;
   box: [number, number, number, number];
   behaviors: Partial<Record<BehaviorCode, number>>; // 行為代號 → 已持續秒數

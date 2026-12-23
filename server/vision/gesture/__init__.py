@@ -583,7 +583,7 @@ class GestureRecognizer:
                 statuses[p.number] = PersonGestureStatus(gesture="middle_finger", hold_seconds=held, status="unverified")
                 continue
 
-            who_name = p.name or p.label
+            who_name = p.label
             if held >= hold_limit:
                 if now - self._last_trigger_at >= cooldown:
                     self._last_trigger_at = now

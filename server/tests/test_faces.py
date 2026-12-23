@@ -7,7 +7,7 @@ import pytest
 
 from conftest import person, upright
 from vision.events import EventStore
-from vision.faces import FaceIdentifier
+from vision.faces import FaceHit, FaceIdentifier
 from vision.faces.store import FaceStore
 
 IMAGE = np.zeros((480, 640, 3), np.uint8)
@@ -548,3 +548,75 @@ def test_changed_track_id_needs_fresh_face(env):
     p = person(upright(), track_id=99, number=1)
     ident.identify(IMAGE, [p], 1)
     assert p.name == "P001" and not p.face_verified
+
+
+def two(ident, now, models, boxes, faces, track_ids=(1, 2)):
+    """同時看兩個人；faces 是各自的臉（None 表示背對）。"""
+    people = [person(upright(), track_id=t, number=n, box=b) for n, t, b in zip((1, 2), track_ids, boxes)]
+    by_number = dict(zip((1, 2), faces))
+
+    def capture(image, p):
+        who = by_number[p.number]
+        if who is None:
+            return None
+        models.identity = who
+        return FaceHit(models.embed(image, None)[0], 0.9, np.zeros((112, 112, 3), np.uint8))
+
+    ident._capture = capture
+    ident.identify(IMAGE, people, now)
+    return people
+
+
+APART = ((0, 40, 100, 260), (300, 40, 400, 260))
+CROSS = ((100, 40, 200, 260), (130, 40, 230, 260))
+
+
+def test_back_turned_after_crossing_is_uncertain_until_face_seen(env):
+    _, _, models, ident, linked = env
+    two(ident, 0, models, APART, (1, 2)); a, b = two(ident, 0.5, models, APART, (1, 2))
+    assert (a.name, b.name) == ("P001", "P002") and not a.uncertain
+    a, _ = two(ident, 5, models, APART, (None, None))   # 分析停頓超過上限
+    assert a.uncertain
+    two(ident, 5.5, models, APART, (1, 2))
+    a, _ = two(ident, 6, models, APART, (None, None))   # 只是背對，沒有交錯
+    assert not a.uncertain and a.sure_name == "P001"
+
+    a, _ = two(ident, 6.5, models, CROSS, (None, None))
+    for t in (7, 7.5, 8):
+        a, _ = two(ident, t, models, APART, (None, None))
+        assert a.uncertain and a.name == "P001" and a.face_id is not None
+        assert a.sure_name is None and a.sure_face_id is None and a.label == "#1"
+    assert ident.name_of(1) == (None, None)
+
+    linked.clear()
+    a, b = two(ident, 8.5, models, APART, (1, None))
+    assert not a.uncertain and a.label == "P001" and b.uncertain
+    assert linked == [(1, a.face_id, "P001")]           # 補上不確定期間的紀錄
+
+
+def test_face_seen_on_other_number_takes_identity_back(env):
+    """兩人交換編號，只有一人露臉：他取回自己的身分，背對的人不再掛他的名字。"""
+    _, _, models, ident, _ = env
+    two(ident, 0, models, APART, (1, 2)); two(ident, 0.5, models, APART, (1, 2))
+    two(ident, 1, models, CROSS, (None, None))
+    for i in range(8):
+        a, b = two(ident, 1.5 + i * 0.5, models, APART, (None, 1))
+    assert b.name == "P001" and not b.uncertain
+    assert a.name is None and a.face_id is None and a.label == "#1"
+
+
+def test_facing_people_stay_certain_while_boxes_overlap(env):
+    _, _, models, ident, _ = env
+    two(ident, 0, models, APART, (1, 2)); two(ident, 0.5, models, APART, (1, 2))
+    for i in range(20):
+        a, b = two(ident, 0.7 + i * 0.2, models, CROSS, (1, 2))
+        if i > 3:
+            assert not a.uncertain and not b.uncertain and a.name == "P001" and b.name == "P002"
+
+
+def test_slow_analysis_does_not_make_people_uncertain(env):
+    _, _, models, ident, _ = env
+    for t in (0, 2, 4):
+        p, _ = two(ident, t, models, APART, (1, 2))
+    p, _ = two(ident, 6, models, APART, (None, None))
+    assert p.name == "P001" and not p.uncertain

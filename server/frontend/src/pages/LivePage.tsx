@@ -344,10 +344,12 @@ export default function LivePage() {
                         {state.gesture?.enabled && (
                           <span
                             className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                              p.named ? "bg-emerald-50 text-emerald-700" : "bg-zinc-100 text-zinc-500"
+                              p.uncertain
+                                ? "bg-amber-100 text-amber-800"
+                                : p.named ? "bg-emerald-50 text-emerald-700" : "bg-zinc-100 text-zinc-500"
                             }`}
                           >
-                            {p.named ? "已命名" : "未命名"}
+                            {p.uncertain ? `#${p.number} 待確認` : p.named ? "已命名" : "未命名"}
                           </span>
                         )}
                       </div>

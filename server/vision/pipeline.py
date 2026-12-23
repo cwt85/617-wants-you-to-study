@@ -67,10 +67,11 @@ VLM_EVIDENCE_CODES = frozenset({"B0", "B1", "B3", "B5", "B6"})
 
 def _overlay_label(p: Person) -> str:
     """OpenCV 畫不出中文：名字不是英數字時，畫面上改顯示 #編號 和代號。"""
+    mark = "?" if p.uncertain else ""
     if p.name and p.name.isascii():
-        return f"#{p.number} {p.name}"
+        return f"#{p.number} {p.name}{mark}"
     if p.face_id is not None:
-        return f"#{p.number} P{p.face_id:03d}"
+        return f"#{p.number} P{p.face_id:03d}{mark}"
     return p.label
 
 
@@ -629,9 +630,9 @@ class Pipeline:
             if ep.code == "B0" and vlm_res is not None
             else behaviors.NAMES.get(ep.code, ep.code)
         )
-        # 有命名用名字，沒命名用編號（含代號）
-        label = (person.name or person.label) if person else f"#{ep.number}"
-        mention = self.telegram.mention(person.face_id, label) if person else None
+        # 確定是誰就用名字或代號並標人；不確定時只用編號、不標人
+        label = person.label if person else f"#{ep.number}"
+        mention = self.telegram.mention(person.sure_face_id, label) if person else None
         tag = (label, mention) if mention else None
         description = vlm_res.detail if vlm_res and vlm_res.detail else None
         evidence = self._evidence_image(ep.code, ep.number, image, now)
@@ -639,8 +640,8 @@ class Pipeline:
         if ev.action == Action.TRIGGER:
             snapshot = self.store.save_snapshot(evidence, now, f"{ep.code}_{ep.number}") if evidence is not None else None
             ep.event_id = self.store.open_behavior(
-                start=ep.start, person_no=ep.number, person_name=person.name if person else None,
-                face_person_id=person.face_id if person else None, behavior=ep.code, duration=ev.duration, confidence=ep.confidence,
+                start=ep.start, person_no=ep.number, person_name=person.sure_name if person else None,
+                face_person_id=person.sure_face_id if person else None, behavior=ep.code, duration=ev.duration, confidence=ep.confidence,
                 description=description, snapshot=snapshot,
             )
             ep.extra["db_refreshed"] = now
@@ -660,8 +661,8 @@ class Pipeline:
                 # 延續自冷卻期後進入第二階段：補開一筆資料庫紀錄與截圖（起點與時長為本次真實連續時段）
                 snapshot = self.store.save_snapshot(evidence, now, f"{ep.code}_{ep.number}") if evidence is not None else None
                 ep.event_id = self.store.open_behavior(
-                    start=ep.start, person_no=ep.number, person_name=person.name if person else None,
-                    face_person_id=person.face_id if person else None, behavior=ep.code, duration=ev.duration,
+                    start=ep.start, person_no=ep.number, person_name=person.sure_name if person else None,
+                    face_person_id=person.sure_face_id if person else None, behavior=ep.code, duration=ev.duration,
                     confidence=ep.confidence, description=description, snapshot=snapshot,
                 )
                 ep.extra["db_refreshed"] = now
@@ -720,7 +721,7 @@ class Pipeline:
         # 持續為還在緩衝窗內的進場事件收集清晰候選圖
         self._entry_frames.observe(now, raw_image, by_number)
 
-        names = {p.number: (p.name, p.face_id) for p in people}
+        names = {p.number: (p.sure_name, p.sure_face_id) for p in people}
         for g in gone:
             names.setdefault(g.number, self.faces.name_of(g.number)[::-1])
         door_open = self.counter.enabled and self.door_sensor.update(
@@ -743,7 +744,7 @@ class Pipeline:
             if ze.direction == "in":
                 p = by_number.get(ze.number)
                 self._entry_frames.start(row_id, ze.number, ze.timestamp, raw_image,
-                                         box=p.xyxy if p else None, has_face=face_id is not None)
+                                         box=p.xyxy if p else None, has_face=p is not None and p.face_id is not None)
 
         if self.counter.enabled:
             for done in self.passages.update(now, door_open, raw_image, passage_events):
@@ -898,7 +899,8 @@ class Pipeline:
                 gst = self.gesture.status_of(p.number) if p.number is not None else None
                 self._people.append({
                     "number": p.number,
-                    "label": p.label,
+                    "label": f"{p.name}？" if p.uncertain and p.name else p.label,
+                    "uncertain": p.uncertain,
                     "name": p.name,
                     "named": p.named,
                     "face_id": p.face_id,

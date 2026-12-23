@@ -281,6 +281,29 @@ def test_alert_requires_recognized_face(setup):
     assert client.put("/api/config", json={"alerts": {"require_face": "yes"}}).status_code == 400
 
 
+def test_uncertain_identity_alerts_with_number_only(setup):
+    """身分不確定時警報照發，但只寫編號、不標人，紀錄也不掛名字。"""
+    cfg, store, pipe = setup
+    cfg.update({"faces": {"enabled": True}})
+    sent, asked = [], []
+    pipe.notifier.send_photo = lambda image, text, tag=None: sent.append((text, tag))
+    pipe.telegram.mention = lambda pid, label: asked.append(pid) or (f"@{label}" if pid else None)
+
+    def identify(image, people, now):
+        for p in people:
+            p.face_id, p.name, p.named, p.uncertain = 7, "小明", True, True
+
+    pipe.faces.identify = identify
+    events = feed(pipe, 12)
+    assert [e.action.value for e in events] == ["trigger"]
+    text, tag = sent[0]
+    assert "#1" in text and "小明" not in text and tag is None and set(asked) == {None}
+    row = store.list_behaviors()[1][0]
+    assert row["person_name"] is None and row["face_person_id"] is None
+    shown = pipe.state()["people"][0]
+    assert shown["label"] == "小明？" and shown["uncertain"] is True
+
+
 @pytest.mark.parametrize("result", [
     VlmResult("empty", "無人", 0.0),
     VlmResult("phone", "滑手機", 0.0, confirmed=False),
