@@ -123,6 +123,11 @@ def test_gesture_requires_named_face_and_hold():
     p_named.face_id = 2
     p_named.name = "小明"
     p_named.named = True
+    assert rec.update(img, [p_named], 190.0) == []
+    assert rec.update(img, [p_named], 191.0) == []
+    assert rec.status_of(2).status == "unverified"  # 還沒用臉確認是本人
+    rec.reset()
+    p_named.face_verified = True
     assert rec.update(img, [p_named], 200.0) == []
     assert rec.status_of(2).status == "holding"
     assert rec.door_open_state(200.0)["door_open"] is False
@@ -187,7 +192,7 @@ def test_pipeline_and_api_gesture_display_and_skeleton_toggle(tmp_path):
             p = person(upright(), track_id=9, number=None)
             p.face_id = 5
             p.name = "王大明"
-            p.named = True
+            p.named = p.face_verified = True
             return [p]
 
         def detect_objects(self, frame):

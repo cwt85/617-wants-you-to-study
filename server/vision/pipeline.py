@@ -699,7 +699,7 @@ class Pipeline:
             return
         client = getattr(self.intrusion.source, "client", None)
         if not trigger.named or client is None or not client.configured:
-            log.warning("手勢未開門：%s", "沒有認出已命名的人" if not trigger.named else "尚未接上門禁系統")
+            log.warning("手勢未開門：%s", "沒有剛確認過臉的已命名人員" if not trigger.named else "尚未接上門禁系統")
             self.gesture.set_unlock(trigger, "failed")
             return
         self.gesture.set_unlock(trigger, "pending")
@@ -840,6 +840,8 @@ class Pipeline:
                 lines.append(f"MIDDLE {gst.hold_seconds:.1f}s")
             elif gst and gst.status == "unnamed":
                 lines.append("MIDDLE (NO NAME)")
+            elif gst and gst.status == "unverified":
+                lines.append("MIDDLE (LOOK AT CAMERA)")
             for i, text in enumerate(lines):
                 y = y1 - 8 - (len(lines) - 1 - i) * 22
                 if y < 16:  # 太靠上就改畫在框內

@@ -15,7 +15,7 @@ export interface LivePerson {
   empty?: boolean; // 框裡沒有人（空椅子、衣物、雜物）
   gesture?: string | null;
   gesture_hold_s?: number;
-  gesture_status?: "holding" | "door_open" | "unnamed" | null;
+  gesture_status?: "holding" | "door_open" | "unnamed" | "unverified" | null;
 }
 
 /** 手勢觸發後門禁的回應；null 表示只在網頁顯示，沒有要求開門 */

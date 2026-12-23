@@ -8,9 +8,12 @@
    - 同時檢查「Top-3 最像樣本平均」與「該人整體質心（Centroid）相似度」雙門檻，避免少數混入的髒樣本把其他人吸進去。
    - 檢查最高分與第二高分的安全差距（margin），太接近則觀望不硬猜。
    - 支援多幀一致確認（confirm_hits，預設 2 幀），避免單幀誤判即鎖定整段軌跡。
-5. 高門檻自動補樣本：
+5. 認出後持續複查：
+   - 追蹤器可能在兩人交錯時把編號接到另一人，所以認出後仍每 verify_seconds 秒比對一次臉。
+   - 連續 MISMATCH_HITS 張臉都不像原本的人，就取消身分重新辨識。
+6. 高門檻自動補樣本：
    - 仍會對已認出人員持續補存高品質樣本，但要求更高的質心／Top-3 相似度、臉部像素寬度與銳利度，防止特徵庫越用越髒。
-6. 若切換特徵模型（例如從 128 維 SFace 升到 512 維 ArcFace），首次載入時會自動對現有 112x112 樣本重算 embedding。
+7. 若切換特徵模型（例如從 128 維 SFace 升到 512 維 ArcFace），首次載入時會自動對現有 112x112 樣本重算 embedding。
 """
 
 from __future__ import annotations
@@ -309,8 +312,35 @@ class _Track:
 
     person_id: int | None = None
     last_try: float = float("-inf")
+    last_learn: float = float("-inf")
+    last_seen: float = float("-inf")
+    confirmed_at: float = float("-inf")  # 最近一次用臉確認是本人；交錯或跟丟後歸零
+    track_id: int | None = None
+    mismatches: int = 0
     pending: list[tuple[float, FaceHit]] = field(default_factory=list)  # (ts, hit) 建新代號用
     match_votes: list[tuple[int, float, FaceHit]] = field(default_factory=list)  # 多幀比對確認票
+
+
+MISMATCH_SIMILARITY = 0.30  # 同一人的臉幾乎都高於此值，不同人幾乎都低於此值
+MISMATCH_HITS = 2
+VERIFIED_SECONDS = 8.0      # 確認過的臉在這段時間內可用來開門
+MAX_UNSEEN_SECONDS = 1.0    # 中斷更久再出現，視為可能換了人
+OVERLAP_RATIO = 0.15        # 兩人的框重疊超過較小框的這個比例，視為可能交換編號
+
+
+def _overlapping(people: list[Person]) -> set[int]:
+    """回傳與別人的框重疊的編號。"""
+    out: set[int] = set()
+    for i, a in enumerate(people):
+        for b in people[i + 1:]:
+            w = min(a.xyxy[2], b.xyxy[2]) - max(a.xyxy[0], b.xyxy[0])
+            h = min(a.xyxy[3], b.xyxy[3]) - max(a.xyxy[1], b.xyxy[1])
+            if w <= 0 or h <= 0:
+                continue
+            small = min((p.xyxy[2] - p.xyxy[0]) * (p.xyxy[3] - p.xyxy[1]) for p in (a, b))
+            if w * h > small * OVERLAP_RATIO:
+                out |= {n for n in (a.number, b.number) if n is not None}
+    return out
 
 
 class FaceIdentifier:
@@ -393,6 +423,8 @@ class FaceIdentifier:
             cfg = dict(self.cfg)
         interval = float(cfg.get("interval_seconds", 0.5))
         resample = float(cfg.get("resample_seconds", 10))
+        verify = float(cfg.get("verify_seconds", 2))
+        crossed = _overlapping(people)
 
         # 第一段：先填入本幀已知人臉，並記錄同幀已佔用的 person_id 防止多人互搶同一身分
         used_pids: set[int] = set()
@@ -402,6 +434,9 @@ class FaceIdentifier:
                 if p.number is None:
                     continue
                 t = self._tracks.setdefault(p.number, _Track())
+                if p.number in crossed or p.track_id != t.track_id or now - t.last_seen > MAX_UNSEEN_SECONDS:
+                    t.confirmed_at = float("-inf")
+                t.track_id, t.last_seen = p.track_id, now
                 known = t.person_id
                 if known is not None:
                     p.face_id, p.name = known, self._names.get(known)
@@ -412,16 +447,21 @@ class FaceIdentifier:
         # 第二段：擷取本幀需嘗試辨識的臉；已知者視高門檻補樣本，未知者做防黑洞比對
         unknown_hits: list[tuple[Person, _Track, FaceHit]] = []
         for p, t, known in candidates:
-            wait = resample if known is not None else interval
+            verified = known is not None and now - t.confirmed_at <= VERIFIED_SECONDS
+            p.face_verified = verified
+            wait = verify if verified else interval
             if now - t.last_try < wait:
                 continue
             t.last_try = now
             hit = self._capture(image, p)
             if hit is None:
                 continue
-            if known is not None:
-                self._learn_known(t, hit, now)
+            if known is not None and self._still_same(p, t, hit, now):
+                if now - t.last_learn >= resample:
+                    t.last_learn = now
+                    self._learn_known(t, hit, now)
             else:
+                used_pids.discard(known)
                 unknown_hits.append((p, t, hit))
 
         if not unknown_hits:
@@ -634,6 +674,37 @@ class FaceIdentifier:
             _, top3, csim, med = _score_against(feats, cent, hit.embedding)
         return top3 >= learn_threshold and csim >= learn_centroid and med >= (learn_centroid - 0.06)
 
+    def _still_same(self, p: Person, t: _Track, hit: FaceHit, now: float) -> bool:
+        """複查已認出的人；連續幾張臉都不像時取消身分並回傳 False。"""
+        with self._lock:
+            pid = t.person_id
+            feats = self._gallery.get(pid)
+            cent = self._centroids.get(pid)
+            threshold = float(self.cfg.get("match_threshold", 0.45))
+            centroid_threshold = float(self.cfg.get("centroid_threshold", 0.42))
+        if feats is None or cent is None or feats.shape[1] != hit.embedding.shape[0]:
+            return True
+        _, top3, csim, med = _score_against(feats, cent, hit.embedding)
+        if top3 >= threshold and csim >= centroid_threshold and med >= centroid_threshold - 0.06:
+            t.mismatches, t.confirmed_at = 0, now
+            p.face_verified = True
+            return True
+        t.confirmed_at = float("-inf")
+        p.face_verified = False
+        if top3 >= MISMATCH_SIMILARITY:
+            return True
+        t.mismatches += 1
+        if t.mismatches < MISMATCH_HITS:
+            return True
+        with self._lock:
+            old = self._names.get(pid)
+            t.person_id, t.mismatches = None, 0
+            t.match_votes.clear()
+            t.pending.clear()
+        p.face_id, p.name, p.named = None, None, False
+        log.info("編號 #%s 的臉不是 %s，重新辨識", p.number, old)
+        return False
+
     def _learn_known(self, t: _Track, hit: FaceHit, now: float) -> None:
         with self._lock:
             pid = t.person_id
@@ -713,6 +784,7 @@ class FaceIdentifier:
             if pid not in self._names:
                 return False
             t.person_id = pid
+            t.confirmed_at, t.last_learn, t.mismatches = now, now, 0
             name = self._names[pid]
             is_named = pid in self._named_ids
         if is_new:
@@ -727,7 +799,7 @@ class FaceIdentifier:
                     saved = True
             if not saved:
                 self.store.touch(pid, now)
-        p.face_id, p.name, p.named = pid, name, is_named
+        p.face_id, p.name, p.named, p.face_verified = pid, name, is_named, True
         if self.on_identified:
             self.on_identified(p.number, pid, name)
         return True

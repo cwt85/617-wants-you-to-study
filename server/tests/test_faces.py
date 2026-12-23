@@ -504,3 +504,47 @@ def test_non_face_crops_are_rejected():
 
     assert accepted(whole, 16) and not accepted(whole, 14)
     assert accepted(partial, 21) and not accepted(partial, 18)
+
+
+def test_swapped_number_is_reidentified(env):
+    """兩人交錯後編號接到另一人：先取消確認，看到不同的臉就換成正確的人。"""
+    _, _, models, ident, _ = env
+    see(ident, 1, 0); a = see(ident, 1, 0.5)
+    models.identity = 2
+    see(ident, 2, 1); b = see(ident, 2, 1.5)
+    models.identity = 1
+    assert see(ident, 1, 2).face_verified
+
+    models.identity = 2  # 編號 1 其實已經是 b
+    ident.forget({2})
+    first = see(ident, 1, 4.5)
+    assert first.name == "P001" and not first.face_verified
+    again = see(ident, 1, 5)
+    if again.face_id != b.face_id:
+        again = see(ident, 1, 5.5)
+    assert again.face_id == b.face_id != a.face_id and again.face_verified
+
+
+def test_crossing_or_new_track_needs_fresh_face(env):
+    _, _, models, ident, _ = env
+    see(ident, 1, 0); assert see(ident, 1, 0.5).face_verified
+    models.detect = lambda image: np.zeros((0, 15), np.float32)  # 之後看不到臉
+    assert see(ident, 1, 1).face_verified
+
+    def frame(now, *people):
+        ident.identify(IMAGE, list(people), now)
+        return people[0]
+
+    near = person(upright(), track_id=1, number=1, box=(100, 100, 200, 300))
+    other = person(upright(), track_id=5, number=5, box=(150, 100, 250, 300))
+    p = frame(1.5, near, other)
+    assert p.name == "P001" and not p.face_verified
+
+
+def test_changed_track_id_needs_fresh_face(env):
+    _, _, models, ident, _ = env
+    see(ident, 1, 0); see(ident, 1, 0.5)
+    models.detect = lambda image: np.zeros((0, 15), np.float32)
+    p = person(upright(), track_id=99, number=1)
+    ident.identify(IMAGE, [p], 1)
+    assert p.name == "P001" and not p.face_verified

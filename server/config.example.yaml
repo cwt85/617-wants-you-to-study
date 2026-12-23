@@ -61,6 +61,7 @@ faces:                     # 人臉自動歸人；臉部照片與特徵存在 da
   model_dir: models          # YuNet 與 ArcFace 模型目錄，第一次使用時自動下載
   recognizer: arcface_r50    # arcface_r50（512 維最高準度）| arcface_mbf（512 維輕量快速）| sface（128 維舊版）
   interval_seconds: 0.5      # 還沒認出的人，每隔幾秒試一次
+  verify_seconds: 2          # 已認出的人，每隔幾秒用臉複查是不是本人（兩人交錯時編號可能互換）
   resample_seconds: 10       # 已認出的人，每隔幾秒嘗試補存一張高畫質樣本
   det_score: 0.75            # 人臉偵測分數下限；太低會把桌面、雜物當成臉
   min_face_px: 30            # 原始畫面裡臉寬小於此值不拿來比對

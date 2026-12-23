@@ -369,7 +369,9 @@ export default function LivePage() {
                           ? "中指手勢已通過姓名驗證"
                           : p.gesture_status === "holding"
                             ? `偵測到中指，確認中（${(p.gesture_hold_s ?? 0).toFixed(1)}s）`
-                            : "偵測到中指（尚未輸入姓名，不開門）"}
+                            : p.gesture_status === "unverified"
+                              ? "偵測到中指，請露出正臉確認身分"
+                              : "偵測到中指（尚未輸入姓名，不開門）"}
                       </div>
                     )}
                     {p.activity_detail && p.activity_detail !== p.activity && entries.length === 0 && (

@@ -80,7 +80,7 @@ class PersonGestureStatus:
 
     gesture: str | None = None        # "middle_finger" | None
     hold_seconds: float = 0.0
-    status: str | None = None         # "holding" | "door_open" | "unnamed" | None
+    status: str | None = None         # "holding" | "door_open" | "unnamed" | "unverified" | None
 
 
 def _generate_palm_anchors() -> np.ndarray:
@@ -579,6 +579,9 @@ class GestureRecognizer:
             if not eligible:
                 statuses[p.number] = PersonGestureStatus(gesture="middle_finger", hold_seconds=held, status="unnamed")
                 continue
+            if require_named and not p.face_verified:
+                statuses[p.number] = PersonGestureStatus(gesture="middle_finger", hold_seconds=held, status="unverified")
+                continue
 
             who_name = p.name or p.label
             if held >= hold_limit:
@@ -592,7 +595,7 @@ class GestureRecognizer:
                         person_number=p.number,
                         person_name=who_name,
                         face_id=p.face_id,
-                        named=bool(p.named and p.name),
+                        named=bool(p.named and p.name and p.face_verified),
                     )
                     triggers.append(trig)
                     self._recent.insert(0, {
