@@ -1,7 +1,8 @@
 """分析主流程：把所有模組串起來，在背景執行緒持續跑。
 
 每一張畫面的處理步驟：
-  0. 暗光保護：畫面平均亮度低於 min_brightness 時暫停偵測，避免關燈後雜訊亂抓人與假臉
+  0. 暗光：平均亮度低於 min_brightness 時把畫面提亮，只偵測人與計算進出，停用摸魚計時、人臉、手勢與 VLM；
+     低於 MIN_COUNT_BRIGHTNESS 時提亮後只剩雜訊，暫停偵測
   1. 偵測：姿態 + 追蹤（每張），物件偵測僅在有設定模型時跑
   2. 編號：track_id → 每日流水號；跨日就歸零
   2.5 人臉歸人：認出來的人，畫面、事件與群組警報改用名字或代號
@@ -47,6 +48,10 @@ from .zones import DoorSensor, EntranceCounter, EntryFrameBuffer, IntrusionDetec
 from .zones.passages import Passage, PassageEvent, PassageRecorder
 
 log = logging.getLogger(__name__)
+
+MIN_COUNT_BRIGHTNESS = 14.0   # 低於此亮度，提亮後雜訊太多，無法判斷門與人
+BOOST_BRIGHTNESS = 100.0      # 暗光時把畫面提亮到這個平均亮度
+LIGHTS_OFF_SECONDS = 3.0      # 畫面變得太暗前幾秒內門邊有人，留一筆待確認的開門紀錄
 
 DB_REFRESH_SECONDS = 10  # 進行中事件每隔多久把持續秒數寫回資料庫
 
@@ -134,7 +139,8 @@ class Pipeline:
         self._last_idle_publish_ts: float = float("-inf")
         self._idle_active = False
         self._monitoring_active = True
-        self._schedule_reason: str | None = None
+        self._schedule_reason: str | None = None  # break / off_hours / dark / too_dark
+        self._near_door_ts = float("-inf")  # 最近一次門邊有人的時間
         self._last_cleanup_day: str | None = None
         self._cleanup_lock = threading.Lock()
         self.last_error: str | None = None
@@ -331,8 +337,15 @@ class Pipeline:
         h, w = frame.image.shape[:2]
         self._update_fps(now)
 
-        # 0) 暗光保護：關燈後畫面極暗，跳過偵測與人臉建檔，但仍處理跨日歸零、事件收尾與追蹤離場
-        if self.min_brightness > 0 and _frame_brightness(frame.image) < self.min_brightness:
+        # 0) 暗光：還看得見就提亮後照常計算進出；太暗則暫停偵測，仍處理跨日歸零、事件收尾與追蹤離場
+        brightness = _frame_brightness(frame.image) if self.min_brightness > 0 else 255.0
+        dark = brightness < self.min_brightness
+        if dark and brightness < MIN_COUNT_BRIGHTNESS:
+            if self._schedule_reason != "too_dark":
+                self._schedule_reason = "too_dark"
+                if self.counter.enabled and now - self._near_door_ts <= LIGHTS_OFF_SECONDS:
+                    log.info("畫面變暗時門邊有人，列為待確認")
+                    self.passages.flag(now)
             day_reset, gone = self.numberer.assign([], now)
             if day_reset:
                 self._on_day_reset(now)
@@ -358,6 +371,10 @@ class Pipeline:
                 annotated = self.render(frame.image, [], dark=True)
                 self._publish(annotated, [], (w, h), now)
             return timer_events
+
+        if dark:
+            boosted = cv2.convertScaleAbs(frame.image, alpha=BOOST_BRIGHTNESS / brightness)
+            frame = Frame(image=boosted, timestamp=now)
 
         # 0.5) 無人靜止降頻省 CPU：空畫面且無待結算追蹤／事件時，沒動靜就降到 idle_fps，入口區有動靜當幀立刻喚醒
         moved = self._has_motion(frame.image)
@@ -397,20 +414,27 @@ class Pipeline:
             self._on_day_reset(now)
 
         # 2.5) 人臉歸人：認出來的人，畫面和事件改用名字或代號（24 小時運行，讓非監控時段的進出與闖空門也能認人）
-        self.faces.identify(frame.image, people, now)
+        if not dark:
+            self.faces.identify(frame.image, people, now)
 
         # 2.6) 手部骨架與中指開門手勢（24 小時運行；僅對已辨識且已輸入姓名者觸發）
-        self.gesture.update(frame.image, people, now)
+        if dark:
+            self.gesture.reset()
+        else:
+            self.gesture.update(frame.image, people, now)
 
         # 2.8) 排程與休息時段：非監控時段／休息時段停用摸魚計時與 VLM，進出與闖空門維持 24 小時
         monitoring_now, schedule_reason = is_monitoring_time(
             now, self.cfg.get("schedule"), self.cfg.get("timezone", "Asia/Taipei")
         )
+        if dark:
+            monitoring_now, schedule_reason = False, "dark"
         by_number = {p.number: p for p in people}
         if not monitoring_now:
             ended: list[TimerEvent] = []
             if self._monitoring_active:
-                log.info("進入%s，暫停摸魚警報與多模態分析", "休息時段" if schedule_reason == "break" else "非監控時段")
+                log.info("進入%s，暫停摸魚警報與多模態分析",
+                         {"break": "休息時段", "dark": "暗光"}.get(schedule_reason, "非監控時段"))
                 for ev in self.timer.end_all():
                     self._handle_timer_event(ev, None, now)
                     ended.append(ev)
@@ -675,6 +699,8 @@ class Pipeline:
             names.setdefault(g.number, self.faces.name_of(g.number)[::-1])
         door_open = self.counter.enabled and self.door_sensor.update(raw_image, people, self.counter.polygon, now)
         passage_events: list[PassageEvent] = []
+        if any(self.counter.near_door(p.xyxy, size) for p in people):
+            self._near_door_ts = now
         for ze in self.counter.update(people, gone, size, now, door_open):
             name, face_id = names.get(ze.number, (None, None))
             row_id = self.store.add_zone_event(ts=ze.timestamp, person_no=ze.number, person_name=name,
@@ -808,6 +834,8 @@ class Pipeline:
         info = f"{self._fps:.1f} fps  people {len(people)}"
         if dark:
             info += "  [DARK PAUSED]"
+        elif schedule_reason == "dark":
+            info += "  [DARK]"
         elif schedule_reason == "break":
             info += "  [BREAK]"
         elif schedule_reason == "off_hours":
@@ -946,6 +974,6 @@ class Pipeline:
             "source_connected": getattr(source, "connected", None),
             "error": self.last_error,
             "health": self.health.snapshot(),
-            "monitoring_active": self._monitoring_active,
+            "monitoring_active": self._monitoring_active and self._schedule_reason is None,
             "schedule_reason": self._schedule_reason,
         }

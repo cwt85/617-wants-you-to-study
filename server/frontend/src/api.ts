@@ -56,7 +56,7 @@ export interface LiveState {
   error: string | null;
   health?: Record<string, { status: "ok" | "failing"; detail: string }>;
   monitoring_active?: boolean;
-  schedule_reason?: "break" | "off_hours" | null;
+  schedule_reason?: "break" | "off_hours" | "dark" | "too_dark" | null;
 }
 
 export interface BehaviorEvent {

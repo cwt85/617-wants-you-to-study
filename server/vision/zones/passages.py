@@ -33,6 +33,7 @@ class Passage:
     last_open: float
     closed_at: float | None = None
     continued: bool = False  # 門持續開著，接續上一筆
+    flagged: bool = False    # 畫面太暗看不到後續，一定保留
     events: list[PassageEvent] = field(default_factory=list)
     shots: list[Shot] = field(default_factory=list)
     shot_interval: float = 0.0
@@ -53,7 +54,7 @@ class PassageRecorder:
     SHOT_WIDTH = 960
     MAX_SHOTS = 40             # 單筆暫存上限，超過就隔張捨棄並拉長間隔
     KEEP_SHOTS = 6             # 結案時挑幾張存檔
-    MERGE_SECONDS = 2.0        # 關門後幾秒內又偵測到開門，視為同一次
+    MERGE_SECONDS = 3.0        # 關門後幾秒內又偵測到開門，視為同一次
     MIN_OPEN_SECONDS = 0.6     # 開門時間更短且沒有人進出，視為誤判
     MAX_OPEN_SECONDS = 300.0
     MAX_GAP_SECONDS = 30.0     # 畫面中斷超過此秒數，中斷前後視為不同次
@@ -78,6 +79,15 @@ class PassageRecorder:
         self._active = [p for p in self._active if p not in done]
         return [p for p in done if self._worth_keeping(p)]
 
+    def flag(self, now: float) -> None:
+        """門邊有人時畫面看不見了：沒有正在進行的開門紀錄就補一筆，交由人工確認。"""
+        cur = self._active[-1] if self._active else None
+        if cur is not None and (cur.closed_at is None or now - cur.closed_at <= self.MERGE_SECONDS):
+            cur.flagged = True
+            return
+        self._active.append(Passage(now, now, closed_at=now, flagged=True, shot_interval=self.SHOT_INTERVAL,
+                                    shots=list(self._recent)))
+
     def flush(self) -> list[Passage]:
         """停止分析時，把還沒結案的紀錄全部結案。"""
         done, self._active = self._active, []
@@ -88,7 +98,7 @@ class PassageRecorder:
         return [p for p in done if self._worth_keeping(p)]
 
     def _worth_keeping(self, p: Passage) -> bool:
-        return bool(p.events) or (not p.continued and p.last_open - p.opened_at >= self.MIN_OPEN_SECONDS)
+        return p.flagged or bool(p.events) or (not p.continued and p.last_open - p.opened_at >= self.MIN_OPEN_SECONDS)
 
     def _track_door(self, now: float, door_open: bool) -> None:
         cur = self._active[-1] if self._active else None

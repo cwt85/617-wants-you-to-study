@@ -56,19 +56,30 @@ class ZoneEvent:
 class DoorSensor:
     """用畫面判斷門是否開著。
 
-    入口區框的是開門時門板會出現的牆面：關門時是平整的牆，邊緣很少；
-    開門時門板的門框、窗與把手會帶來大量邊緣。人會遮住牆面，所以先扣掉人框。
+    入口區框的是開門時門板會出現的牆面。符合任一項就算開門：
+    - 銳利邊緣：門框、窗與把手的邊緣很銳利；照在牆上的陽光邊緣柔和，不會超過門檻。
+    - 突然過曝：門外強光照進來，整片牆變成全白。
+    - 偏暗：牆面原本比畫面其他地方亮，被深色門板蓋住後反而較暗。
+    人會遮住牆面，所以先扣掉人框。
     """
 
-    EDGE_LEVEL = 5.0          # 梯度超過這個值算邊緣（灰階）
-    OPEN_RATIO = 0.12         # 邊緣比例高於此值 = 開門
-    CLOSE_RATIO = 0.10        # 低於此值 = 關門，中間維持原狀態
+    SHARP_LEVEL = 20.0        # 梯度超過這個值算銳利邊緣（灰階）
+    SHARP_OPEN = 0.02         # 銳利邊緣比例高於此值 = 開門
+    SHARP_CLOSE = 0.012       # 已開門時，低於此值才算關門
+    GLARE_LEVEL = 250         # 灰階高於此值算過曝
+    GLARE_OPEN = 0.5          # 牆面過曝比例高於此值 = 門外強光照進來
+    GLARE_FRAME = 0.4         # 牆面以外的過曝比例高於此值 = 剛開燈、曝光還沒穩定，不判斷
+    GLARE_MAX_SECONDS = 15.0  # 只有過曝、一直沒看到門框超過此秒數，視為陽光直射牆面
+    SOFT_LEVEL = 5.0
+    DARK_RATIO = 0.95         # 牆面亮度低於畫面其他地方的此倍數，且有門板紋理 = 開門
+    DARK_TEXTURE = 0.08
     MIN_VISIBLE = 0.3         # 沒被人遮住的比例低於此值時不判斷
     BOX_MEMORY_SECONDS = 1.5  # 漏偵測一兩張時，仍扣掉剛才的人框
     WIDTH = 324
 
     def __init__(self) -> None:
         self.is_open = False
+        self._glare_since: float | None = None  # 從何時開始只有過曝、沒有其他開門跡象
         self._boxes: deque[tuple[float, tuple[float, float, float, float]]] = deque()
         self._mask_key: tuple | None = None
         self._mask: np.ndarray | None = None
@@ -110,12 +121,24 @@ class DoorSensor:
                  max(0, int(bx1 * k) - 3 - x1):max(0, int(bx2 * k) + 3 - x1)] = 0
         if total == 0 or mask.sum() < total * self.MIN_VISIBLE:
             return self.is_open
-        small = cv2.resize(image, (w, h), interpolation=cv2.INTER_AREA)[y1:y2, x1:x2]
-        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
+        small = cv2.resize(image, (w, h), interpolation=cv2.INTER_AREA)
+        full = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
+        gray, outside = full[y1:y2, x1:x2], full[self._mask == 0]
+        if float((outside > self.GLARE_LEVEL).mean()) > self.GLARE_FRAME:
+            return self.is_open
+        wall = gray[mask > 0]
         gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
         gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-        ratio = float((np.hypot(gx, gy)[mask > 0] / 8 > self.EDGE_LEVEL).mean())
-        self.is_open = ratio > (self.CLOSE_RATIO if self.is_open else self.OPEN_RATIO)
+        edges = np.hypot(gx, gy)[mask > 0] / 8
+        sharp = float((edges > self.SHARP_LEVEL).mean()) > (self.SHARP_CLOSE if self.is_open else self.SHARP_OPEN)
+        dark = (float(wall.mean()) < float(outside.mean()) * self.DARK_RATIO
+                and float((edges > self.SOFT_LEVEL).mean()) > self.DARK_TEXTURE)
+        glare = float((wall > self.GLARE_LEVEL).mean()) > self.GLARE_OPEN
+        if sharp or dark or not glare:
+            self._glare_since = None
+        elif self._glare_since is None:
+            self._glare_since = now
+        self.is_open = sharp or dark or (glare and now - self._glare_since <= self.GLARE_MAX_SECONDS)
         return self.is_open
 
 
@@ -154,7 +177,9 @@ class EntranceCounter:
     def enabled(self) -> bool:
         return bool(self.polygon)
 
-    def _near_door(self, box: tuple[float, float, float, float], size: tuple[int, int]) -> bool:
+    def near_door(self, box: tuple[float, float, float, float], size: tuple[int, int]) -> bool:
+        if not self.enabled:
+            return False
         w, h = size
         xs = [x * w for x, _ in self.polygon]
         ys = [y * h for _, y in self.polygon]
@@ -178,7 +203,7 @@ class EntranceCounter:
         for p in people:
             st = self._states.get(p.number)
             if st is None:
-                entering = self._near_door(p.xyxy, size) and self._door_opened_between(now - self.ENTER_AFTER_OPEN, now)
+                entering = self.near_door(p.xyxy, size) and self._door_opened_between(now - self.ENTER_AFTER_OPEN, now)
                 self._states[p.number] = _TrackState(box=p.xyxy, entering=entering)
                 continue
             st.box = p.xyxy
@@ -190,7 +215,7 @@ class EntranceCounter:
 
         for g in gone:
             st = self._states.pop(g.number, None)
-            if st is None or st.hits < self.MIN_HITS or not self._near_door(st.box, size):
+            if st is None or st.hits < self.MIN_HITS or not self.near_door(st.box, size):
                 continue
             if self._door_opened_between(g.last_seen - self.EXIT_AFTER_OPEN, g.last_seen + self.EXIT_BEFORE_OPEN):
                 events.append(ZoneEvent("out", g.number, g.last_seen))

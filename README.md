@@ -304,7 +304,8 @@ TELEGRAM_ADMIN_CHAT_ID=<管理者的 chat ID>
 | `error while attempting to bind on address` | 8080 埠被佔用，在 `config.yaml` 改 `web: {port: 8090}` |
 | 第一次啟動很久都沒畫面 | 正在下載模型，看終端機的下載進度 |
 | 每秒張數遠低於 5 | CPU 不夠快，確認 `models.objects`、`models.gamepad` 是 `null`，或把 `analysis.fps` 調低；計時一律照實際時間算，不會少算 |
-| 畫面顯示 `[DARK PAUSED]` | 畫面太暗（低於 `analysis.min_brightness`），暫停偵測；開燈後自動恢復 |
+| 畫面顯示 `[DARK PAUSED]` | 畫面幾乎全黑，暫停偵測；開燈後自動恢復 |
+| 畫面顯示 `[DARK]` | 關燈後仍看得見（低於 `analysis.min_brightness`），只計算進出，不判斷摸魚與人臉 |
 | 畫面顯示 `[IDLE]`，每秒張數變低 | 畫面沒人也沒動靜，自動降頻省 CPU，屬於正常現象；不想要就把 `analysis.idle_fps` 設為 0 |
 | 畫面顯示 `[OFF-HOURS]` 或 `[BREAK]`，沒有摸魚警報 | 目前是非監控時段或休息時段，到設定頁調整排程 |
 | 即時畫面出現「系統警示」 | 括號內是異常的元件：`source` 影像來源、`pipeline` 分析迴圈、`vlm` 多模態模型、`door_api` 門禁、`disk` 磁碟空間、`telegram` 通知 |

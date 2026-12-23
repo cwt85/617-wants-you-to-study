@@ -8,7 +8,7 @@ const PAGE_SIZE = 10;
 const reasonText = (item: Passage) =>
   item.reasons
     .map((r) => {
-      if (r === "nobody") return "門開了，沒看到人進出";
+      if (r === "nobody") return "沒看到人進出";
       if (r === "mixed") return "同時有進有出";
       const unswiped = item.events.filter((e) => e.unswiped);
       const dirs = [unswiped.some((e) => e.direction === "in") && "進場", unswiped.some((e) => e.direction === "out") && "離場"];

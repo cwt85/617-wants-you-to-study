@@ -240,7 +240,14 @@ export default function LivePage() {
                 {state.monitoring_active === false && (
                   <StatusBadge
                     ok={null}
-                    label={state.schedule_reason === "break" ? "休息時段（僅計進出）" : "非監控時段（僅計進出）"}
+                    label={
+                      {
+                        break: "休息時段（僅計進出）",
+                        off_hours: "非監控時段（僅計進出）",
+                        dark: "暗光（僅計進出）",
+                        too_dark: "畫面太暗（暫停偵測）",
+                      }[state.schedule_reason ?? "off_hours"]
+                    }
                   />
                 )}
                 <span className="font-mono-num ml-auto text-xs text-zinc-500">

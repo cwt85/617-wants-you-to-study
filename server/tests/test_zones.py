@@ -103,6 +103,39 @@ def test_door_sensor_open_close_and_person_masked():
     assert s.update(blocked, [], poly, 4) is False  # 漏偵測一張仍記得人框
 
 
+def _room(wall: int, floor: int = 90) -> np.ndarray:
+    img = np.full((1000, 1000, 3), floor, np.uint8)
+    cv2.rectangle(img, (660, 0), (1000, 1000), (wall,) * 3, -1)
+    return img
+
+
+def test_door_sensor_ignores_sunlight_on_wall():
+    """沒開燈時陽光照在牆上：光影邊緣柔和，不算開門。"""
+    img = _room(150)
+    cv2.rectangle(img, (740, 260), (860, 420), (245,) * 3, -1)
+    sun = cv2.GaussianBlur(img, (0, 0), 18)
+    s = DoorSensor()
+    assert not any(s.update(sun, [], [tuple(p) for p in ENTRANCE], t) for t in range(5))
+
+
+def test_door_sensor_dark_door_panel_without_sharp_edges():
+    """門全開時門板蓋滿牆面，只剩木紋，靠牆面變暗判斷。"""
+    img = _room(60, floor=150)
+    for x in range(700, 900, 24):
+        cv2.line(img, (x, 200), (x, 900), (75,) * 3, 6)
+    assert DoorSensor().update(img, [], [tuple(p) for p in ENTRANCE], 0)
+
+
+def test_door_sensor_glare_opens_then_expires():
+    poly = [tuple(p) for p in ENTRANCE]
+    s = DoorSensor()
+    assert not s.update(_room(190), [], poly, 0)
+    assert s.update(_room(255), [], poly, 1)            # 門外強光照進來
+    assert not s.update(_room(255), [], poly, 30)       # 一直只有過曝，是陽光直射牆面
+    assert not s.update(_room(190), [], poly, 31)
+    assert not s.update(_room(255, floor=255), [], poly, 32)  # 剛開燈整個畫面過曝，維持原狀態
+
+
 def test_disabled_without_polygon():
     c = EntranceCounter([])
     assert not c.enabled

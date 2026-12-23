@@ -198,7 +198,7 @@ export default function SettingsPage() {
             onChange={(v) => set(["analysis", "fps"], v)}
           />
           <NumberField
-            label="關燈暫停亮度（0＝停用）"
+            label="關燈亮度，低於此值只計進出（0＝停用）"
             value={cfg.analysis?.min_brightness ?? 0}
             onChange={(v) => set(["analysis", "min_brightness"], v ?? 0)}
           />

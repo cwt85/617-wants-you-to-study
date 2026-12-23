@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pytest
+from conftest import person, upright
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
@@ -11,6 +12,7 @@ from api.main import create_app
 from config import Config
 from vision.events import EventStore
 from vision.pipeline import Pipeline
+from vision.types import Frame
 from vision.zones import ZoneEvent
 from vision.zones.passages import PassageEvent, PassageRecorder
 
@@ -218,3 +220,53 @@ def test_exit_is_checked_but_never_alerted(tmp_path, swipe_at, connected, flagge
     item = store.list_passages()[1][0]
     assert item["auto_out"] == 1 and item["reasons"] == (["no_swipe"] if flagged else [])
     assert store.list_zone_events()[1][0]["intrusion"] is flagged and sent == []
+
+
+def lights_off_pipeline(tmp_path, dark_level):
+    """門邊的人在第 8 秒關燈，第 9～12 秒開門，第 10 秒離開。"""
+
+    class Detector:
+        def detect_people(self, frame):
+            self.levels.append(float(frame.image.mean()))
+            t = frame.timestamp - T0.timestamp()
+            return [person(upright(), track_id=1, number=None, box=(330, 150, 420, 460))] if t < 10 else []
+
+        def detect_objects(self, frame):
+            return []
+
+    cfg = Config(tmp_path / "cfg.yaml")
+    cfg.update({"vlm": {"enabled": False}, "faces": {"enabled": False}, "gesture": {"enabled": False},
+                "analysis": {"min_brightness": 30, "idle_fps": 0},
+                "zones": {"entrance": [[0.7, 0.1], [0.9, 0.1], [0.9, 0.9], [0.7, 0.9]]}})
+    store, det = EventStore(tmp_path / "data"), Detector()
+    det.levels = []
+    store.init_occupancy(T0)
+    pipe = Pipeline(cfg, store, detector=det)
+    for i in range(200):
+        t = i * 0.2
+        image = np.full((480, 640, 3), 140, np.uint8)
+        if 9 < t < 12:
+            for x in range(450, 580, 8):
+                image[40:440, x:x + 4] = 46
+        if t >= 8:
+            image = (image * (dark_level / 140)).astype(np.uint8)
+        pipe.process(Frame(image=image, timestamp=T0.timestamp() + t))
+        if i == 100:
+            state = pipe.state()
+    return store, det, state
+
+
+def test_exit_after_lights_off_is_counted(tmp_path):
+    store, det, state = lights_off_pipeline(tmp_path, 25)
+    assert [z["direction"] for z in store.list_zone_events()[1]] == ["out"]
+    assert store.list_passages()[1][0]["status"] == "auto"
+    assert min(det.levels) > 80  # 偵測用的是提亮後的畫面
+    assert state["schedule_reason"] == "dark" and state["monitoring_active"] is False
+
+
+def test_exit_in_total_darkness_asks_for_review(tmp_path):
+    store, _, state = lights_off_pipeline(tmp_path, 8)
+    assert store.list_zone_events()[0] == 0
+    total, items = store.list_passages()
+    assert total == 1 and items[0]["status"] == "pending" and items[0]["photos"]
+    assert state["schedule_reason"] == "too_dark"
