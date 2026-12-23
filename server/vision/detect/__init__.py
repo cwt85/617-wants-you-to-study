@@ -12,7 +12,9 @@
 from __future__ import annotations
 
 import logging
+import os
 
+import cv2
 import numpy as np
 
 from ..types import Box, Frame, Person
@@ -20,6 +22,12 @@ from ..types import Box, Frame, Person
 log = logging.getLogger(__name__)
 
 PHONE_LABEL = "cell phone"  # COCO 類別名稱
+OPENCV_THREADS = 3
+
+
+def _restore_opencv_threads() -> None:
+    """匯入 ultralytics 會把 OpenCV 設成單執行緒，臉部與手部模型會慢約一倍，載入後改回來。"""
+    cv2.setNumThreads(max(1, min(OPENCV_THREADS, os.cpu_count() or 1)))
 
 
 class Detector:
@@ -38,6 +46,7 @@ class Detector:
 
             log.info("載入姿態模型 %s", self.cfg["pose"])
             self._pose = YOLO(self.cfg["pose"])
+            _restore_opencv_threads()
             # 比追蹤器先註冊，才拿得到還沒給編號的人框
             self._pose.add_callback("on_predict_postprocess_end", self._keep_detected_boxes)
         return self._pose
@@ -50,6 +59,7 @@ class Detector:
 
             log.info("載入物件模型 %s", self.cfg["objects"])
             self._objects = YOLO(self.cfg["objects"])
+            _restore_opencv_threads()
         return self._objects
 
     def _load_gamepad(self):
@@ -61,6 +71,7 @@ class Detector:
 
                 log.info("載入 YOLOE 模型 %s", self.cfg["gamepad"])
                 model = YOLOE(self.cfg["gamepad"])
+                _restore_opencv_threads()
                 model.set_classes(list(self.cfg.get("gamepad_prompts", ["game controller"])))
                 self._gamepad = model
             except Exception:  # YOLOE 需要額外下載文字編碼器，失敗時不讓整個系統掛掉

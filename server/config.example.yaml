@@ -88,8 +88,7 @@ gesture:                   # 手部骨架與中指開門偵測（OpenCV Zoo ONNX
   enabled: true              # 是否啟用手部與中指手勢偵測
   show_skeleton: true        # 在即時畫面繪製身體 17 點＋手部 21 點骨架，方便確認辨識狀態
   model_dir: models          # Palm + HandPose ONNX 模型目錄（首次啟動自動下載）
-  interval_seconds: 0.35     # 手部推論間隔秒數（兼顧流暢度與 CPU 負載）
-  hold_seconds: 0.4          # 中指持續幾秒才觸發開門（防單幀誤判）
+  interval_seconds: 0.35     # 手部推論間隔秒數；已命名的人舉起前臂時每張畫面都檢查
   cooldown_seconds: 8        # 觸發開門後的冷卻秒數
   display_seconds: 6         # Web 端「開門」提示維持顯示秒數
   require_named_face: true   # 必須已辨識人臉且已設定姓名才觸發開門

@@ -712,7 +712,8 @@ class Pipeline:
                 log.warning("手勢開門失敗：%s", exc)
                 self.gesture.set_unlock(trigger, "failed")
             else:
-                log.info("手勢已開門：%s", trigger.person_name)
+                waited = f"，第一次認到後 {time.time() - trigger.first_seen:.1f} 秒" if trigger.first_seen else ""
+                log.info("手勢已開門：%s%s", trigger.person_name, waited)
                 self.gesture.set_unlock(trigger, "opened")
 
         threading.Thread(target=run, name="gesture-unlock", daemon=True).start()

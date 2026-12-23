@@ -512,7 +512,7 @@ def _validate(patch: dict, merged: dict | None = None, old: dict | None = None) 
             val = gesture_cfg[key]
             if not _is_finite_num(val) or val <= 0:
                 raise HTTPException(400, f"gesture.{key} 必須是正數")
-    for key in ("hold_seconds", "palm_score", "hand_conf", "min_wrist_conf"):
+    for key in ("palm_score", "hand_conf", "min_wrist_conf"):
         if key in gesture_cfg:
             val = gesture_cfg[key]
             if not _is_finite_num(val) or val < 0:

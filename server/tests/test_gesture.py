@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import threading
 
 import numpy as np
@@ -25,7 +26,7 @@ from vision.gesture import (
     is_middle_finger,
 )
 from vision.pipeline import Pipeline
-from vision.types import Frame
+from vision.types import L_ELBOW, L_WRIST, R_ELBOW, R_WRIST, Frame
 
 
 def _make_hand(
@@ -94,13 +95,12 @@ class _FakeHandModels:
         return [((10.0, 10.0, 90.0, 90.0), self.landmarks.copy(), 0.95)]
 
 
-def test_gesture_requires_named_face_and_hold():
+def test_gesture_requires_named_face_and_two_hits():
     img = np.full((480, 640, 3), 120, np.uint8)
     rec = GestureRecognizer(
         cfg={
             "enabled": True,
             "interval_seconds": 0.0,
-            "hold_seconds": 0.4,
             "cooldown_seconds": 8.0,
             "display_seconds": 5.0,
             "require_named_face": True,
@@ -118,7 +118,7 @@ def test_gesture_requires_named_face_and_hold():
     assert rec.status_of(1).status == "unnamed"
     assert rec.door_open_state(101.0)["door_open"] is False
 
-    # 2) 已輸入自訂姓名並辨識到：持續滿 hold_seconds 後觸發開門
+    # 2) 已輸入自訂姓名並辨識到：最近 3 次檢查有 2 次認到就觸發開門
     p_named = person(upright(), track_id=2, number=2)
     p_named.face_id = 2
     p_named.name = "小明"
@@ -176,7 +176,6 @@ def test_pipeline_and_api_gesture_display_and_skeleton_toggle(tmp_path):
                 "enabled": True,
                 "show_skeleton": True,
                 "interval_seconds": 0.0,
-                "hold_seconds": 0.3,
                 "display_seconds": 6.0,
                 "require_named_face": True,
             },
@@ -266,3 +265,72 @@ def test_gesture_unlock_only_for_named_people(tmp_path, enabled, named, connecte
             t.join(2)
     assert pipe.gesture._recent[0]["unlock"] == result
     assert client.reasons == ["手勢開門：王大明"] * asked
+
+
+def _named(raised: bool = False):
+    p = person(upright(), track_id=1, number=1)
+    p.name, p.face_id, p.named, p.face_verified = "小明", 1, True, True
+    p.keypoints[[L_ELBOW, R_ELBOW]] = [[60, 200, 0.9], [140, 200, 0.9]]
+    p.keypoints[[L_WRIST, R_WRIST]] = [[60, 150 if raised else 250, 0.9], [140, 250, 0.9]]
+    return p
+
+
+@pytest.mark.parametrize("seen, fires_at", [
+    ([1, 1], 1),
+    ([1, 0, 1], 2),        # 漏認一次仍觸發
+    ([1, 0, 0, 1], None),  # 太零散不算
+    ([0, 1, 0, 0], None),
+])
+def test_two_of_last_three_checks_trigger(seen, fires_at):
+    models = _FakeHandModels(None)
+    rec = GestureRecognizer({"interval_seconds": 0.0}, models_factory=lambda: models)
+    img = np.full((480, 640, 3), 120, np.uint8)
+    fired = []
+    for i, ok in enumerate(seen):
+        models.landmarks = _make_hand(middle_up=True) if ok else None
+        for t in rec.update(img, [_named()], 100.0 + i * 0.25):
+            fired.append(i)
+            assert t.first_seen == 100.0
+    assert fired == ([] if fires_at is None else [fires_at])
+
+
+def test_old_hits_expire():
+    rec = GestureRecognizer({"interval_seconds": 0.0}, models_factory=lambda: _FakeHandModels(_make_hand(middle_up=True)))
+    img = np.full((480, 640, 3), 120, np.uint8)
+    assert rec.update(img, [_named()], 100.0) == []
+    assert rec.update(img, [_named()], 103.0) == []
+    assert len(rec.update(img, [_named()], 103.3)) == 1
+
+
+def test_raised_forearm_is_checked_every_frame():
+    calls = []
+
+    class Models:
+        def detect_hands(self, roi):
+            calls.append(1)
+            return []
+
+    img = np.full((480, 640, 3), 120, np.uint8)
+
+    def count(p):
+        calls.clear()
+        rec = GestureRecognizer({"interval_seconds": 10.0}, models_factory=Models)
+        for i in range(5):
+            rec.update(img, [p], 100.0 + i * 0.2)
+        return len(calls)
+
+    low = count(_named())
+    assert count(_named(raised=True)) == low * 5
+    stranger = _named(raised=True)
+    stranger.named = False
+    assert count(stranger) == low
+
+
+def test_opencv_threads_restored_after_ultralytics():
+    import cv2
+
+    from vision.detect import _restore_opencv_threads
+
+    cv2.setNumThreads(0)
+    _restore_opencv_threads()
+    assert cv2.getNumThreads() >= min(2, os.cpu_count() or 1)
