@@ -205,7 +205,7 @@ def test_entry_frame_buffer_picks_two_sharp_spaced_frames():
 
 
 def test_door_api_swipe_source_and_held_open():
-    """門禁唯讀 API：上鎖時照刷卡比對；門常開（door_unlocked=True）時不誤報闖空門。"""
+    """門禁 API：上鎖時照刷卡比對；門常開（door_unlocked=True）時不誤報闖空門。"""
 
     class FakeDoorClient:
         configured = True

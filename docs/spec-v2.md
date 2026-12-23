@@ -103,7 +103,7 @@
 - **刷卡紀錄來源（`SwipeSource` 可抽換介面）**：
   - `none`：未串接（所有進場皆判為無刷卡紀錄；離場不檢查，也不因此列為待確認）。
   - `file`：讀取模擬刷卡檔（每行一筆 ISO 8601 時間，檔案異動時自動重讀，供開發與 DEMO 使用）。
-  - `door_api`：使用獨立唯讀 Token（`.env` 之 `DOOR_READONLY_TOKEN`）呼叫門禁唯讀端點 `GET /api/door/recent-unlocks?seconds=120`，取得 `door_unlocked`（是否常開）與刷卡／遠端開門時間戳（不含個資、不需管理員帳密）；當 `door_unlocked` 為 `true` 時自動放行不誤報闖空門。
+  - `door_api`：以門禁的監視系統帳號（`.env` 之 `DOOR_MONITOR_USERNAME` 與 `DOOR_MONITOR_SECRET`）向 `POST /auth/token` 換取短效 token，再呼叫 `GET /api/door/recent-unlocks?seconds=120`，取得 `door_unlocked`（是否常開）與刷卡／遠端開門時間戳（不含個資，不需管理員權限）；帳號未設定時視同未串接，查詢失敗時保留待判定的進出並重試；當 `door_unlocked` 為 `true` 時自動放行不誤報闖空門。
 - **進場雙清晰截圖機制（`EntryFrameBuffer`）**：
   - 進場事件建立後，於接下來 `intrusion_capture_seconds`（預設 `4` 秒）內持續緩衝該人員出現的原始畫面。
   - 針對每張畫面內該人員框計算 Laplacian 方差銳利度（並依框完整度與是否已偵測到人臉加權）。

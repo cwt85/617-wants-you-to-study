@@ -169,9 +169,8 @@ class Pipeline:
             self.cfg.get("zones.swipe_source"),
             self.cfg.data_dir().parent,
             door_cfg=self.cfg.get("door_api"),
-            door_username=Config.secret("DOOR_ADMIN_USERNAME"),
-            door_password=Config.secret("DOOR_ADMIN_PASSWORD"),
-            door_readonly_token=Config.secret("DOOR_READONLY_TOKEN"),
+            door_username=Config.secret("DOOR_MONITOR_USERNAME"),
+            door_secret=Config.secret("DOOR_MONITOR_SECRET"),
         )
         return IntrusionDetector(
             swipe_source,

@@ -1,17 +1,12 @@
 """門禁 HTTP API 用戶端（規格 3.3）。
 
-提供兩種模式：
-1. 唯讀刷卡查詢（推薦，不需要管理員密碼）：
-   使用 .env 的 DOOR_READONLY_TOKEN，以 Authorization: Bearer 呼叫
-   GET /api/door/recent-unlocks?seconds=120，取得 door_unlocked（是否常開）與開門時間戳。
-2. 管理員模式（僅供選配或後續自動開門）：
-   POST /login 取得 admin_token cookie，呼叫 /admin/logs、/admin/door/events 或 /admin/door/unlock。
+以門禁的監視系統帳號（.env 的 DOOR_MONITOR_USERNAME 與 DOOR_MONITOR_SECRET）換取短效 token，
+查詢最近的開鎖時間與門是否常開。這個帳號查不到姓名、學號與卡號。
 """
 
 from __future__ import annotations
 
 import logging
-import threading
 import time
 from datetime import datetime, timezone
 
@@ -19,7 +14,8 @@ import requests
 
 log = logging.getLogger(__name__)
 
-TOKEN_TTL = 8 * 3600 - 300  # 提早 5 分鐘重新登入，避免剛好過期
+TOKEN_RENEW_MARGIN = 60.0   # 提早這麼多秒換 token，避免剛好過期
+LOGIN_RETRY_SECONDS = 60.0  # 換 token 失敗後隔這麼久再試，避免撞到門禁的登入次數限制
 
 
 def _parse_ts(value: str | None) -> float | None:
@@ -35,110 +31,61 @@ def _parse_ts(value: str | None) -> float | None:
 
 
 class DoorClient:
-    def __init__(
-        self,
-        base_url: str,
-        username: str | None = None,
-        password: str | None = None,
-        timeout: float = 10,
-        readonly_token: str | None = None,
-    ):
-        self.base_url = base_url.rstrip("/")
-        self.username = username
-        self.password = password
-        self.readonly_token = (readonly_token or "").strip() or None
+    """不可同時由多個執行緒呼叫，由 DoorApiSwipeSource 負責排隊。"""
+
+    def __init__(self, base_url: str, username: str | None = None, secret: str | None = None, timeout: float = 5):
+        self.base_url = base_url.strip().rstrip("/")
+        self.username = (username or "").strip()
+        self._secret = (secret or "").strip()
         self.timeout = timeout
-        self._session = requests.Session()
-        self._logged_in_at = 0.0
-        self._lock = threading.Lock()
+        self._token: str | None = None
+        self._token_until = 0.0
+        self._login_after = 0.0
+        self._login_error = ""
 
     @property
     def configured(self) -> bool:
         valid_url = bool(self.base_url and not self.base_url.startswith("http://<"))
-        has_auth = bool(self.readonly_token or (self.username and self.password))
-        return valid_url and has_auth
+        return valid_url and bool(self.username and self._secret)
 
-    def _login(self) -> None:
-        if not self.username or not self.password:
-            raise RuntimeError(".env 缺少 DOOR_ADMIN_USERNAME 或 DOOR_ADMIN_PASSWORD")
-        self._session.cookies.clear()
-        resp = self._session.post(
-            f"{self.base_url}/login",
-            data={"username": self.username, "password": self.password},
+    def _login(self) -> str:
+        now = time.monotonic()
+        if now < self._login_after:
+            raise RuntimeError(self._login_error)
+        self._token = None
+        self._login_after = now + LOGIN_RETRY_SECONDS
+        self._login_error = "門禁登入失敗：連線異常"
+        resp = requests.post(
+            f"{self.base_url}/auth/token",
+            data={"username": self.username, "password": self._secret},
             timeout=self.timeout,
-            allow_redirects=False,  # 登入成功常回 302，cookie 在這個回應裡
+            allow_redirects=False,
         )
-        if "admin_token" not in self._session.cookies:
-            raise RuntimeError(f"門禁登入失敗（HTTP {resp.status_code}）")
-        self._logged_in_at = time.time()
-
-    def _request(self, method: str, path: str, **kwargs) -> requests.Response:
-        with self._lock:
-            for attempt in range(2):
-                if attempt == 1 or time.time() - self._logged_in_at > TOKEN_TTL:
-                    self._login()
-                resp = self._session.request(method, f"{self.base_url}{path}", timeout=self.timeout, **kwargs)
-                if resp.status_code in (401, 403):
-                    self._logged_in_at = 0.0
-                    continue
-                return resp
-            return resp  # type: ignore[possibly-undefined]
+        if resp.status_code != 200:
+            self._login_error = f"門禁登入失敗：HTTP {resp.status_code}"
+            raise RuntimeError(self._login_error)
+        payload = resp.json()
+        self._token = payload["access_token"]
+        self._token_until = now + float(payload.get("expires_in", 3600)) - TOKEN_RENEW_MARGIN
+        self._login_after = 0.0
+        return self._token
 
     def recent_unlock_status(self, seconds: int = 120) -> tuple[bool, list[float]]:
-        """唯讀查詢門禁是否處於常開模式，以及最近開門／刷卡的 Unix 時間戳。
-
-        優先走獨立唯讀端點 GET /api/door/recent-unlocks（使用 DOOR_READONLY_TOKEN）；
-        若未設定唯讀 token 且有管理員帳密，則退回舊版 /admin/logs 與 /admin/door/events。
-        """
-        if self.readonly_token:
+        """回傳門是否常開，以及最近 seconds 秒內刷卡與遠端開鎖的 Unix 時間。"""
+        for attempt in range(2):
+            token = self._token if time.monotonic() < self._token_until else None
             resp = requests.get(
                 f"{self.base_url}/api/door/recent-unlocks",
                 params={"seconds": seconds},
-                headers={"Authorization": f"Bearer {self.readonly_token}"},
+                headers={"Authorization": f"Bearer {token or self._login()}"},
                 timeout=self.timeout,
+                allow_redirects=False,
             )
-            if not resp.ok:
-                raise RuntimeError(f"查詢門禁唯讀開門介面失敗：HTTP {resp.status_code}")
-            payload = resp.json()
-            door_unlocked = bool(payload.get("door_unlocked", False))
-            timestamps = [
-                ts
-                for row in payload.get("unlocks", [])
-                if (ts := _parse_ts(row.get("at"))) is not None
-            ]
-            return door_unlocked, sorted(timestamps)
-
-        return False, self.recent_swipes()
-
-    def recent_swipes(self, limit: int = 50) -> list[float]:
-        """管理員介面相容：查詢最近刷卡（/admin/logs）與遠端開門（/admin/door/events）時間。"""
-        timestamps: list[float] = []
-
-        resp = self._request("GET", "/admin/logs", params={"limit": limit})
-        if resp.ok:
-            for row in resp.json():
-                if row.get("action") in ("entry", "unlock", None):
-                    ts = _parse_ts(row.get("timestamp"))
-                    if ts is not None:
-                        timestamps.append(ts)
-        else:
-            raise RuntimeError(f"查詢門禁刷卡紀錄失敗：HTTP {resp.status_code}")
-
-        ev_resp = self._request("GET", "/admin/door/events", params={"limit": min(limit, 30)})
-        if ev_resp.ok:
-            for row in ev_resp.json():
-                if row.get("action") == "remote_unlock" and row.get("result") == "accepted":
-                    ts = _parse_ts(row.get("created_at"))
-                    if ts is not None:
-                        timestamps.append(ts)
-
-        return sorted(timestamps)
-
-    def unlock(self) -> bool:
-        """開門；成功回傳 True。cookie 失效（401/403）時重新登入再試一次。"""
-        resp = self._request("POST", "/admin/door/unlock")
-        if resp.ok:
-            log.info("已呼叫門禁開門")
-            return True
-        log.warning("門禁開門失敗：HTTP %s", resp.status_code)
-        return False
+            if resp.status_code != 401 or attempt:
+                break
+            self._token = None  # token 提早失效，例如門禁更換金鑰
+        if resp.status_code != 200:
+            raise RuntimeError(f"查詢門禁開鎖時間失敗：HTTP {resp.status_code}")
+        payload = resp.json()
+        times = (_parse_ts(row.get("at")) for row in payload["unlocks"])
+        return bool(payload["door_unlocked"]), sorted(t for t in times if t is not None)

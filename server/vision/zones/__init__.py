@@ -391,7 +391,7 @@ class FileSwipeSource(SwipeSource):
 
 
 class DoorApiSwipeSource(SwipeSource):
-    """透過門禁唯讀 API（GET /api/door/recent-unlocks）查詢刷卡／開門紀錄與是否常開。"""
+    """透過門禁的監視系統帳號（GET /api/door/recent-unlocks）查詢刷卡／開門紀錄與是否常開。"""
 
     def __init__(self, client: DoorClient, cache_seconds: float = 3.0, window_seconds: int = 120):
         self.client = client
@@ -435,7 +435,7 @@ class DoorApiSwipeSource(SwipeSource):
                     self.last_error = "門禁刷卡 API 尚未設定完整"
                     self.last_error_code = "not_configured"
                     if not self._warned:
-                        log.warning("門禁刷卡 API 尚未設定完整（請檢查 door_api.base_url 與 .env 的 DOOR_READONLY_TOKEN）")
+                        log.warning("門禁刷卡 API 尚未設定完整（請檢查 door_api.base_url 與 .env 的 DOOR_MONITOR_USERNAME、DOOR_MONITOR_SECRET）")
                         self._warned = True
                     return
             try:
@@ -484,8 +484,7 @@ def create_swipe_source(
     base_dir: Path,
     door_cfg: dict | None = None,
     door_username: str | None = None,
-    door_password: str | None = None,
-    door_readonly_token: str | None = None,
+    door_secret: str | None = None,
 ) -> SwipeSource:
     kind = (cfg or {}).get("type")
     if kind == "file":
@@ -493,7 +492,7 @@ def create_swipe_source(
         return FileSwipeSource(p if p.is_absolute() else base_dir / p)
     if kind == "door_api":
         base_url = (door_cfg or {}).get("base_url") or cfg.get("base_url") or ""
-        client = DoorClient(base_url, door_username, door_password, readonly_token=door_readonly_token)
+        client = DoorClient(base_url, door_username, door_secret)
         # 預設 300 秒（上限 600 秒）涵蓋 window_before + window_after + 故障重試視窗
         return DoorApiSwipeSource(
             client,
@@ -550,7 +549,7 @@ class IntrusionDetector:
         if getattr(self.source, "is_door_unlocked", lambda: False)():
             return []
 
-        # 若來源有查詢窗口上限（如門禁唯讀 API 查近 N 秒），且某筆重試事件的刷卡前窗已早於該窗口，
+        # 若來源有查詢窗口上限（如門禁 API 查近 N 秒），且某筆重試事件的刷卡前窗已早於該窗口，
         # 則無法安全確認是否刷過卡，直接略過寫 log，避免門禁恢復後把舊進場誤報成闖空門
         coverage = getattr(self.source, "coverage_seconds", None)
         if coverage is not None:

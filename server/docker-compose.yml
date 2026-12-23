@@ -4,7 +4,7 @@ services:
     build: .
     platform: linux/amd64
     restart: unless-stopped
-    env_file: .env                     # VLM_API_KEY、TELEGRAM_*、DOOR_ADMIN_*
+    env_file: .env                     # VLM_API_KEY、TELEGRAM_*、DOOR_MONITOR_*
     environment:
       CONFIG_PATH: /app/config/config.yaml
     volumes:

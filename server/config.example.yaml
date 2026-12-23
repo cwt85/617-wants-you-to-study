@@ -144,7 +144,7 @@ schedule:
 
 door_api:
   enabled: false
-  base_url: http://<door>:<port>  # 唯讀 Token 設在 .env 的 DOOR_READONLY_TOKEN（對應門禁的 CAMERA_READONLY_TOKEN）
+  base_url: http://<door>:<port>  # 監視系統帳號設在 .env 的 DOOR_MONITOR_USERNAME 與 DOOR_MONITOR_SECRET
 
 health:
   enabled: true                # 系統異常／斷線／磁碟空間不足時發通知（可選設 TELEGRAM_ADMIN_CHAT_ID）

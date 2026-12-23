@@ -4,7 +4,7 @@
 - source：即時串流超過 stream_stall_seconds 無新幀或斷線
 - pipeline：分析主迴圈非預期中止或連續處理例外
 - vlm：多模態 API 連續失敗或連續空解析
-- door_api：門禁唯讀 API 連續查詢失敗（低頻主動探活）
+- door_api：門禁 API 連續查詢失敗（低頻主動探活）
 - disk：資料目錄剩餘磁碟空間過低
 
 狀態機具備啟動寬限、去抖動、防洗版重發（remind_minutes）與異常排除後的恢復通知。
@@ -199,7 +199,7 @@ class HealthMonitor:
         else:
             out["vlm"] = (True, "", "")
 
-        # 4) 門禁唯讀 API（有啟用時每 60 秒低頻探活）
+        # 4) 門禁 API（有啟用時每 60 秒低頻探活）
         swipe_src = getattr(getattr(p, "intrusion", None), "source", None)
         if swipe_src is not None and hasattr(swipe_src, "probe"):
             if now - self._last_door_probe >= 60.0:

@@ -433,7 +433,7 @@ export default function SettingsPage() {
               className="w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 text-sm text-zinc-900 outline-none focus:border-zinc-900"
             >
               <option value="none">未串接（每次進場皆標無刷卡）</option>
-              <option value="door_api">門禁唯讀 API（/api/door/recent-unlocks）</option>
+              <option value="door_api">門禁系統</option>
               <option value="file">本機模擬檔</option>
             </select>
           </label>
@@ -446,7 +446,7 @@ export default function SettingsPage() {
         </div>
         {cfg.zones?.swipe_source?.type === "door_api" && (
           <TextField
-            label="門禁 API 網址（唯讀 Token 設在 .env 的 DOOR_READONLY_TOKEN）"
+            label="門禁網址（帳號設在 .env 的 DOOR_MONITOR_USERNAME 與 DOOR_MONITOR_SECRET）"
             value={cfg.door_api?.base_url ?? ""}
             onChange={(v) => set(["door_api", "base_url"], v)}
             placeholder="http://<door>:<port>"
