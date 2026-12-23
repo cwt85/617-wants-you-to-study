@@ -158,24 +158,9 @@ export default function LivePage() {
   return (
     <div className="grid gap-4 lg:grid-cols-[1fr_320px]">
       <div className="space-y-3">
-        {state?.gesture?.enabled && state.gesture.door_open && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border-2 border-emerald-500 bg-emerald-50 px-4 py-3 text-emerald-950 shadow-xs">
-            <div className="flex items-center gap-3">
-              <span className="rounded-md bg-emerald-600 px-2.5 py-1 text-sm font-bold tracking-wide text-white">
-                {unlockLabel(state.gesture.unlock)}
-              </span>
-              <div>
-                <div className="text-sm font-semibold">
-                  中指手勢 — {state.gesture.door_open_by ?? "已命名成員"}
-                </div>
-                <div className="text-xs text-emerald-800">
-                  {state.gesture.unlock ? "已通過人臉與姓名辨識" : "已通過人臉與姓名辨識，未開啟實際開門"}
-                </div>
-              </div>
-            </div>
-            <span className="font-mono-num rounded-md bg-emerald-100 px-2 py-1 text-xs font-medium text-emerald-800">
-              {state.gesture.door_open_remaining_s.toFixed(0)}s
-            </span>
+        {state?.gesture?.enabled && state.gesture.door_open && state.gesture.unlock === "failed" && (
+          <div className="rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-sm font-semibold text-rose-800 shadow-xs">
+            中指手勢開門失敗 — {state.gesture.door_open_by ?? "已命名成員"}
           </div>
         )}
 

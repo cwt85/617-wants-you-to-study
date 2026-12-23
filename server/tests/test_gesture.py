@@ -379,3 +379,17 @@ def test_first_hit_is_confirmed_on_newest_frame(tmp_path):
     pipe.process(Frame(image=img, timestamp=1_800_000_100.0))
     pipe.process(Frame(image=img, timestamp=1_800_000_100.0))
     assert pipe.gesture.door_open_state(1_800_000_100.0)["recent"] == []
+
+
+def test_only_failed_unlock_is_announced_on_the_video(tmp_path):
+    cfg = Config(tmp_path / "cfg.yaml")
+    cfg.update({"faces": {"enabled": False}})
+    pipe = Pipeline(cfg, EventStore(tmp_path / "data"), detector=object())
+    img = np.full((480, 640, 3), 120, np.uint8)
+    frames = {}
+    for result in (None, "opened", "failed"):
+        state = {**pipe.gesture.door_open_state(0.0), "door_open": result is not None, "door_open_by": "amy", "unlock": result}
+        pipe.gesture.door_open_state = lambda now, state=state: state
+        frames[result] = pipe.render(img, [], now=0.0)
+    assert np.array_equal(frames["opened"], frames[None])
+    assert not np.array_equal(frames["failed"], frames[None])

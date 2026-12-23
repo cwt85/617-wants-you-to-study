@@ -872,14 +872,13 @@ class Pipeline:
 
         if now is not None and self.gesture.enabled:
             gstate = self.gesture.door_open_state(now)
-            if gstate["door_open"]:
+            if gstate["door_open"] and gstate["unlock"] == "failed":
                 who_ascii = gstate["door_open_by"] if (gstate["door_open_by"] or "").isascii() else "NAMED USER"
-                title = {None: "GESTURE", "pending": "UNLOCKING", "failed": "UNLOCK FAILED"}.get(gstate["unlock"], "DOOR OPEN")
-                banner = f"{title} - {who_ascii} ({gstate['door_open_remaining_s']:.0f}s)"
+                banner = f"UNLOCK FAILED - {who_ascii}"
                 (tw, th), baseline = cv2.getTextSize(banner, cv2.FONT_HERSHEY_SIMPLEX, 0.85, 2)
                 bx1, by1 = 12, 12
                 bx2, by2 = min(w - 12, bx1 + tw + 24), by1 + th + baseline + 18
-                cv2.rectangle(out, (bx1, by1), (bx2, by2), (45, 175, 70), -1)
+                cv2.rectangle(out, (bx1, by1), (bx2, by2), COLOR_ALERT, -1)
                 cv2.putText(out, banner, (bx1 + 12, by2 - baseline - 8),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255, 255, 255), 2, cv2.LINE_AA)
 
