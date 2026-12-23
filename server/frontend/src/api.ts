@@ -18,6 +18,9 @@ export interface LivePerson {
   gesture_status?: "holding" | "door_open" | "unnamed" | null;
 }
 
+/** 手勢觸發後門禁的回應；null 表示只在網頁顯示，沒有要求開門 */
+export type UnlockResult = "pending" | "opened" | "failed" | null;
+
 export interface GestureState {
   enabled: boolean;
   show_skeleton: boolean;
@@ -27,6 +30,7 @@ export interface GestureState {
   door_open_by: string | null;
   door_open_at: string | null;
   door_open_remaining_s: number;
+  unlock?: UnlockResult;
   hands_detected: number;
   middle_finger_detected: boolean;
   recent: {
@@ -34,6 +38,7 @@ export interface GestureState {
     person_no: number;
     person_name: string;
     face_id: number | null;
+    unlock?: UnlockResult;
   }[];
 }
 

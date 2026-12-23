@@ -71,6 +71,7 @@ class GestureTrigger:
     person_number: int
     person_name: str
     face_id: int | None
+    named: bool = False
 
 
 @dataclass
@@ -591,6 +592,7 @@ class GestureRecognizer:
                         person_number=p.number,
                         person_name=who_name,
                         face_id=p.face_id,
+                        named=bool(p.named and p.name),
                     )
                     triggers.append(trig)
                     self._recent.insert(0, {
@@ -598,9 +600,10 @@ class GestureRecognizer:
                         "person_no": p.number,
                         "person_name": who_name,
                         "face_id": p.face_id,
+                        "unlock": None,
                     })
                     self._recent = self._recent[:10]
-                    log.info("中指手勢觸發開門（Web 顯示）：%s (#%s)", who_name, p.number)
+                    log.info("中指手勢觸發：%s (#%s)", who_name, p.number)
                 # 只有在目前開門提示視窗內且觸發者為本人時才標 door_open，避免冷卻期誤顯示開門
                 is_active_open = now <= self._door_open_until and self._door_open_by == who_name
                 statuses[p.number] = PersonGestureStatus(
@@ -613,6 +616,12 @@ class GestureRecognizer:
 
         self._statuses = statuses
         return triggers
+
+    def set_unlock(self, trigger: GestureTrigger, result: str) -> None:
+        """記錄這次手勢實際開門的結果：pending、opened 或 failed；只在網頁顯示時為 None。"""
+        for item in self._recent:
+            if item["timestamp"] == trigger.timestamp:
+                item["unlock"] = result
 
     @property
     def hands(self) -> list[DetectedHand]:
@@ -632,6 +641,7 @@ class GestureRecognizer:
             "door_open": active,
             "door_open_by": self._door_open_by if active else None,
             "door_open_at": self._door_open_at,
+            "unlock": self._recent[0]["unlock"] if active and self._recent else None,
             "door_open_remaining_s": round(remaining, 1),
             "hands_detected": len(self._hands),
             "middle_finger_detected": any(h.is_middle_finger for h in self._hands),

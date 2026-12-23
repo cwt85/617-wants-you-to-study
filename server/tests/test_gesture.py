@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
+import threading
 
 import numpy as np
+import pytest
 import yaml
 from conftest import person, upright
 from fastapi.testclient import TestClient
@@ -17,6 +19,7 @@ from vision.faces.store import FaceStore
 from vision.gesture import (
     DetectedHand,
     GestureRecognizer,
+    GestureTrigger,
     draw_hand_skeletons,
     draw_pose_skeleton,
     is_middle_finger,
@@ -225,3 +228,36 @@ def test_draw_skeletons_does_not_crash():
     draw_pose_skeleton(img, [p])
     draw_hand_skeletons(img, [DetectedHand(1, (60, 60, 140, 210), _make_hand(middle_up=True), 0.9, True)])
     assert int(img.sum()) > 0
+
+
+@pytest.mark.parametrize("enabled, named, connected, error, result, asked", [
+    (False, True, True, None, None, 0),
+    (True, True, True, None, "opened", 1),
+    (True, True, True, RuntimeError("HTTP 403"), "failed", 1),
+    (True, False, True, None, "failed", 0),
+    (True, True, False, None, "failed", 0),
+])
+def test_gesture_unlock_only_for_named_people(tmp_path, enabled, named, connected, error, result, asked):
+    class Client:
+        configured = connected
+        reasons: list[str] = []
+
+        def unlock(self, reason):
+            self.reasons.append(reason)
+            if error:
+                raise error
+
+    cfg = Config(tmp_path / "cfg.yaml")
+    cfg.update({"faces": {"enabled": False}, "gesture": {"unlock_door": enabled}})
+    pipe = Pipeline(cfg, EventStore(tmp_path / "data"), detector=object())
+    client = Client()
+    client.reasons = []
+    pipe.intrusion.source = type("Source", (), {"client": client})()
+    trigger = GestureTrigger(100.0, 1, "王大明", 5, named)
+    pipe.gesture._recent = [{"timestamp": 100.0, "unlock": None}]
+    pipe._open_by_gesture(trigger)
+    for t in threading.enumerate():
+        if t.name == "gesture-unlock":
+            t.join(2)
+    assert pipe.gesture._recent[0]["unlock"] == result
+    assert client.reasons == ["手勢開門：王大明"] * asked

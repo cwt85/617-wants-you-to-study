@@ -1,6 +1,6 @@
 // 即時畫面：MJPEG 串流、系統狀態、場域人數、畫面中人員與近期事件
 import { useRef, useState } from "react";
-import { api, formatDuration, formatTime, snapshotUrl, type BehaviorCode, who } from "../api";
+import { api, formatDuration, formatTime, snapshotUrl, type BehaviorCode, type UnlockResult, who } from "../api";
 import { IconAlert, IconCamera, IconChevronRight, IconMaximize, IconRefresh } from "../components/Icons";
 import Lightbox, { type LightboxItem } from "../components/Lightbox";
 import OccupancyCard from "../components/OccupancyCard";
@@ -104,6 +104,13 @@ function LiveStream() {
   );
 }
 
+function unlockLabel(result: UnlockResult | undefined) {
+  if (result === "opened") return "已開門";
+  if (result === "pending") return "開門中";
+  if (result === "failed") return "開門失敗";
+  return "僅顯示";
+}
+
 export default function LivePage() {
   const { data: state, error } = usePolling(api.state, 1000);
   const { data: recentEvents } = usePolling(() => api.events({ limit: 4, offset: 0 }), 8000);
@@ -155,14 +162,14 @@ export default function LivePage() {
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border-2 border-emerald-500 bg-emerald-50 px-4 py-3 text-emerald-950 shadow-xs">
             <div className="flex items-center gap-3">
               <span className="rounded-md bg-emerald-600 px-2.5 py-1 text-sm font-bold tracking-wide text-white">
-                開門
+                {unlockLabel(state.gesture.unlock)}
               </span>
               <div>
                 <div className="text-sm font-semibold">
-                  中指手勢觸發開門 — {state.gesture.door_open_by ?? "已命名成員"}
+                  中指手勢 — {state.gesture.door_open_by ?? "已命名成員"}
                 </div>
                 <div className="text-xs text-emerald-800">
-                  已通過人臉與姓名辨識（目前為 Web 顯示模式，未實際驅動門鎖）
+                  {state.gesture.unlock ? "已通過人臉與姓名辨識" : "已通過人臉與姓名辨識，未開啟實際開門"}
                 </div>
               </div>
             </div>
@@ -283,7 +290,7 @@ export default function LivePage() {
                 }`}
               >
                 {state.gesture.door_open
-                  ? "開門"
+                  ? unlockLabel(state.gesture.unlock)
                   : state.gesture.middle_finger_detected
                     ? "偵測到中指"
                     : "待命中"}
@@ -299,7 +306,7 @@ export default function LivePage() {
                 {state.gesture.recent.slice(0, 4).map((item, idx) => (
                   <li key={`${item.at}-${idx}`} className="flex items-center justify-between text-xs">
                     <span className="font-medium text-emerald-800">
-                      開門 · {item.person_name} #{item.person_no}
+                      {unlockLabel(item.unlock)} · {item.person_name} #{item.person_no}
                     </span>
                     <span className="font-mono-num text-[11px] text-zinc-500">{formatTime(item.at)}</span>
                   </li>
@@ -359,7 +366,7 @@ export default function LivePage() {
                         }`}
                       >
                         {p.gesture_status === "door_open"
-                          ? "開門（中指手勢已通過姓名驗證）"
+                          ? "中指手勢已通過姓名驗證"
                           : p.gesture_status === "holding"
                             ? `偵測到中指，確認中（${(p.gesture_hold_s ?? 0).toFixed(1)}s）`
                             : "偵測到中指（尚未輸入姓名，不開門）"}

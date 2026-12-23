@@ -58,6 +58,20 @@ ARCFACE_DST = np.array(
 )
 
 
+# arcface_r50 的特徵長度門檻：清楚的臉約 20 以上，誤偵測多在 15 以下
+MIN_FEATURE_NORM = 15.0
+MIN_PARTIAL_FEATURE_NORM = 20.0
+MAX_MISSING_RATIO = 0.05
+
+
+def missing_ratio(crop: np.ndarray) -> float:
+    """對齊後超出原圖而補黑的比例：與邊緣相連的全黑區塊。"""
+    h, w = crop.shape[:2]
+    _, _, stats, _ = cv2.connectedComponentsWithStats((crop.max(axis=2) < 8).astype(np.uint8))
+    edge = [a for x, y, bw, bh, a in stats[1:] if x == 0 or y == 0 or x + bw == w or y + bh == h]
+    return float(sum(edge)) / (h * w)
+
+
 def align_face_112(image: np.ndarray, face: np.ndarray) -> np.ndarray:
     """依 YuNet 的 5 個臉部關鍵點做相似變換，對齊裁切成標準 112x112 影像。"""
     src = np.asarray(face[4:14], dtype=np.float32).reshape(5, 2)
@@ -159,6 +173,23 @@ class FaceModels:
 
     def embed_crop(self, crop: np.ndarray) -> np.ndarray:
         """對已對齊的 112x112 臉部圖抽 L2 正規化特徵向量。"""
+        feat = self._raw_feature(crop)
+        return feat / (float(np.linalg.norm(feat)) + 1e-9)
+
+    def embed_face(self, crop: np.ndarray) -> np.ndarray | None:
+        """同 embed_crop，但看起來不是清楚的臉時回傳 None。
+
+        後腦勺、紙箱等誤偵測的特徵長度明顯較短；對齊後缺一塊的圖多半也不是正臉，門檻更高。
+        """
+        feat = self._raw_feature(crop)
+        norm = float(np.linalg.norm(feat))
+        if self.recognizer_type == "arcface_r50":
+            partial = missing_ratio(crop) > MAX_MISSING_RATIO
+            if norm < (MIN_PARTIAL_FEATURE_NORM if partial else MIN_FEATURE_NORM):
+                return None
+        return feat / (norm + 1e-9)
+
+    def _raw_feature(self, crop: np.ndarray) -> np.ndarray:
         if crop.shape[:2] != (112, 112):
             crop = cv2.resize(crop, (112, 112), interpolation=cv2.INTER_LINEAR)
         with self._net_lock:
@@ -174,7 +205,7 @@ class FaceModels:
                 feat = self._arcface.forward().flatten().astype(np.float32)
             else:
                 feat = self._sface.feature(crop).flatten().astype(np.float32)  # type: ignore[union-attr]
-        return feat / (float(np.linalg.norm(feat)) + 1e-9)
+        return feat
 
     def align(self, image: np.ndarray, face: np.ndarray) -> np.ndarray:
         """對齊並裁切成 112x112 臉部圖（便宜操作，可先做銳利度過濾再推論特徵）。"""
@@ -557,7 +588,9 @@ class FaceIdentifier:
             sharp = crop_sharpness(aligned)
             if min_sharp > 0 and sharp < min_sharp:
                 return None
-            emb = models.embed_crop(aligned)
+            emb = getattr(models, "embed_face", models.embed_crop)(aligned)
+            if emb is None:
+                return None
         else:
             emb, aligned = models.embed(crop, best)
             sharp = crop_sharpness(aligned)

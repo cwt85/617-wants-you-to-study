@@ -92,7 +92,7 @@ gesture:                   # 手部骨架與中指開門偵測（OpenCV Zoo ONNX
   cooldown_seconds: 8        # 觸發開門後的冷卻秒數
   display_seconds: 6         # Web 端「開門」提示維持顯示秒數
   require_named_face: true   # 必須已辨識人臉且已設定姓名才觸發開門
-  unlock_door: false         # false = 僅在 Web 顯示「開門」（不實際驅動門鎖）
+  unlock_door: false         # true = 認出已命名的人時請門禁開門（需 door_api，且門禁已開放此帳號開門）；false = 只在網頁顯示
   palm_score: 0.40           # 手掌偵測分數門檻
   hand_conf: 0.60            # 手部 21 點骨架信心門檻
   min_wrist_conf: 0.25       # 人體手腕關鍵點最低信心

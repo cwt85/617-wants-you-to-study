@@ -458,6 +458,11 @@ export default function SettingsPage() {
             value={!!cfg.zones?.intrusion_alert}
             onChange={(v) => set(["zones", "intrusion_alert"], v)}
           />
+          <SwitchRow
+            label="中指手勢實際開門（關閉時只在網頁顯示；需接上門禁系統）"
+            value={!!cfg.gesture?.unlock_door}
+            onChange={(v) => set(["gesture", "unlock_door"], v)}
+          />
         </div>
       </Section>
 

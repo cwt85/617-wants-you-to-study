@@ -483,3 +483,24 @@ def test_capture_skips_embed_crop_when_blurry_and_api_blocks_model_dir(tmp_path)
     assert client.put("/api/config", json=whole).status_code == 200
     assert client.put("/api/config", json={"faces": {"recognizer": "unknown"}}).status_code == 400
     assert client.put("/api/config", json={"gesture": "not-a-dict"}).status_code == 400
+
+
+def test_non_face_crops_are_rejected():
+    """特徵太短，或對齊後缺一塊且特徵不夠長的圖，不拿來辨識也不存成樣本。"""
+    from vision.faces import FaceModels, missing_ratio
+
+    whole = np.full((112, 112, 3), 120, np.uint8)
+    whole[50:60, 50:60] = 0  # 臉中間的黑色（瞳孔、鏡框）不算缺塊
+    partial = whole.copy()
+    partial[:, :30] = 0
+    assert missing_ratio(whole) == 0 and missing_ratio(partial) > 0.2
+
+    m = FaceModels.__new__(FaceModels)
+    m.recognizer_type = "arcface_r50"
+
+    def accepted(crop, norm):
+        m._raw_feature = lambda _: np.eye(1, 512, dtype=np.float32)[0] * norm
+        return m.embed_face(crop) is not None
+
+    assert accepted(whole, 16) and not accepted(whole, 14)
+    assert accepted(partial, 21) and not accepted(partial, 18)

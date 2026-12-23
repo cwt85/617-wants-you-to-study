@@ -18,12 +18,17 @@ class Resp:
 class FakeDoor:
     def __init__(self, monkeypatch):
         self.now, self.logins, self.valid = 1000.0, 0, set()
-        self.login_status, self.query_status = 200, 200
+        self.login_status, self.query_status, self.unlock_status, self.unlocks = 200, 200, 200, []
         monkeypatch.setattr(door.time, "monotonic", lambda: self.now)
         monkeypatch.setattr(door.requests, "post", self.post)
         monkeypatch.setattr(door.requests, "get", self.get)
 
-    def post(self, url, data, **_):
+    def post(self, url, data, headers=None, **_):
+        if url == "http://door:8000/api/door/unlock":
+            if headers["Authorization"] not in self.valid:
+                return Resp(401)
+            self.unlocks.append(data["reason"])
+            return Resp(self.unlock_status)
         self.logins += 1
         assert url == "http://door:8000/auth/token" and data == {"username": "monitor", "password": "s"}
         if self.login_status != 200:
@@ -92,3 +97,13 @@ def test_missing_account_behaves_like_not_connected(fake):
     d.add_entry(ZoneEvent("in", 1, 100.0))
     assert [e.number for e in d.check(111.0)] == [1]
     assert not source.connected and not source.is_unavailable() and fake.logins == 0
+
+
+def test_unlock_reports_reason_and_refusal(fake):
+    c = make()
+    c.unlock("手勢開門：王大明")
+    assert fake.unlocks == ["手勢開門：王大明"]
+    fake.unlock_status = 403
+    with pytest.raises(RuntimeError, match="沒有開放"):
+        c.unlock()
+    assert fake.logins == 1

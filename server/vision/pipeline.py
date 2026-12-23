@@ -37,7 +37,7 @@ from .detect import Detector
 from .events import EventStore
 from .faces import FaceIdentifier
 from .faces.store import FaceStore
-from .gesture import GestureRecognizer, draw_hand_skeletons, draw_pose_skeleton
+from .gesture import GestureRecognizer, GestureTrigger, draw_hand_skeletons, draw_pose_skeleton
 from .health import HealthMonitor
 from .schedule import is_monitoring_time
 from .sources import FrameSource, create_source
@@ -421,7 +421,8 @@ class Pipeline:
         if dark:
             self.gesture.reset()
         else:
-            self.gesture.update(frame.image, people, now)
+            for trigger in self.gesture.update(frame.image, people, now):
+                self._open_by_gesture(trigger)
 
         # 2.8) 排程與休息時段：非監控時段／休息時段停用摸魚計時與 VLM，進出與闖空門維持 24 小時
         monitoring_now, schedule_reason = is_monitoring_time(
@@ -690,6 +691,29 @@ class Pipeline:
         """某個編號認出是誰：今天這個編號已經寫進資料庫的事件補上名字。"""
         self.store.link_face(number, self._midnight(), face_id, name or f"P{face_id:03d}")
 
+    def _open_by_gesture(self, trigger: GestureTrigger) -> None:
+        """gesture.unlock_door 開啟時請門禁開門；只接受認出臉且已命名的人。"""
+        if not self.cfg.get("gesture.unlock_door", False):
+            return
+        client = getattr(self.intrusion.source, "client", None)
+        if not trigger.named or client is None or not client.configured:
+            log.warning("手勢未開門：%s", "沒有認出已命名的人" if not trigger.named else "尚未接上門禁系統")
+            self.gesture.set_unlock(trigger, "failed")
+            return
+        self.gesture.set_unlock(trigger, "pending")
+
+        def run() -> None:
+            try:
+                client.unlock(f"手勢開門：{trigger.person_name}")
+            except Exception as exc:
+                log.warning("手勢開門失敗：%s", exc)
+                self.gesture.set_unlock(trigger, "failed")
+            else:
+                log.info("手勢已開門：%s", trigger.person_name)
+                self.gesture.set_unlock(trigger, "opened")
+
+        threading.Thread(target=run, name="gesture-unlock", daemon=True).start()
+
     def _handle_zones(self, people, gone, size, now, raw_image, by_number, extra_boxes=()) -> None:
         # 持續為還在緩衝窗內的進場事件收集清晰候選圖
         self._entry_frames.observe(now, raw_image, by_number)
@@ -824,7 +848,8 @@ class Pipeline:
             gstate = self.gesture.door_open_state(now)
             if gstate["door_open"]:
                 who_ascii = gstate["door_open_by"] if (gstate["door_open_by"] or "").isascii() else "NAMED USER"
-                banner = f"DOOR OPEN - {who_ascii} ({gstate['door_open_remaining_s']:.0f}s)"
+                title = {None: "GESTURE", "pending": "UNLOCKING", "failed": "UNLOCK FAILED"}.get(gstate["unlock"], "DOOR OPEN")
+                banner = f"{title} - {who_ascii} ({gstate['door_open_remaining_s']:.0f}s)"
                 (tw, th), baseline = cv2.getTextSize(banner, cv2.FONT_HERSHEY_SIMPLEX, 0.85, 2)
                 bx1, by1 = 12, 12
                 bx2, by2 = min(w - 12, bx1 + tw + 24), by1 + th + baseline + 18
@@ -892,6 +917,7 @@ class Pipeline:
                         "person_no": item["person_no"],
                         "person_name": item["person_name"],
                         "face_id": item["face_id"],
+                        "unlock": item["unlock"],
                     }
                     for item in graw["recent"]
                 ],
