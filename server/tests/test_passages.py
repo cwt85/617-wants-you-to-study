@@ -52,6 +52,18 @@ def test_flicker_is_merged_and_blip_is_dropped():
     assert [round(p.opened_at) for p in done] == [20]
 
 
+def test_opening_split_by_person_in_doorway_is_joined():
+    """開門途中被人擋住切成兩筆，前一筆沒有人進出就併入下一筆。"""
+    done = play(PassageRecorder(14), 60, [(10, 12), (16, 20)], [(28, "out", 17)])
+    assert counts(done) == [(0, 1)]
+    assert round(done[0].opened_at) == 10 and done[0].shots[0].timestamp < 10
+
+
+def test_opening_with_nobody_is_kept_when_next_is_not_close():
+    done = play(PassageRecorder(14), 60, [(10, 12), (18, 20)], [(28, "out", 19)])
+    assert counts(done) == [(0, 0), (0, 1)]
+
+
 def test_door_held_open_is_split():
     done = play(PassageRecorder(14), 800, [(10, 700)], [(400, "in", 400)], step=0.5)
     assert counts(done) == [(0, 0), (1, 0)]  # 第三段沒有人進出，不留紀錄
@@ -166,7 +178,7 @@ def test_pipeline_and_api(tmp_path):
                 "zones": {"entrance": [[0.7, 0.2], [0.9, 0.2], [0.9, 0.9]]}})
     store = EventStore(tmp_path / "data")
     pipe = Pipeline(cfg, store, detector=object())
-    pipe.door_sensor.update = lambda image, people, polygon, now: 10 <= now - T0.timestamp() < 13
+    pipe.door_sensor.update = lambda image, people, polygon, now, extra: 10 <= now - T0.timestamp() < 13
     for i in range(200):
         pipe._handle_zones([], [], (120, 90), T0.timestamp() + i * 0.2, IMAGE, {})
 
@@ -212,7 +224,7 @@ def test_exit_is_checked_but_never_alerted(tmp_path, swipe_at, connected, flagge
     pipe = Pipeline(cfg, store, detector=object())
     sent = []
     pipe.notifier.send_photos = lambda *a: sent.append(a)
-    pipe.door_sensor.update = lambda image, people, polygon, now: 6 <= now - T0.timestamp() < 9
+    pipe.door_sensor.update = lambda image, people, polygon, now, extra: 6 <= now - T0.timestamp() < 9
     events = {85: [ZoneEvent("out", 1, T0.timestamp() + 7)]}
     for i in range(200):
         pipe.counter.update = lambda *a, i=i: events.get(i, [])
@@ -229,7 +241,7 @@ def lights_off_pipeline(tmp_path, dark_level):
         def detect_people(self, frame):
             self.levels.append(float(frame.image.mean()))
             t = frame.timestamp - T0.timestamp()
-            return [person(upright(), track_id=1, number=None, box=(330, 150, 420, 460))] if t < 10 else []
+            return [person(upright(), track_id=1, number=None, box=(360, 150, 460, 460))] if t < 10 else []
 
         def detect_objects(self, frame):
             return []

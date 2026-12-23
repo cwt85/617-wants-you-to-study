@@ -52,6 +52,15 @@ def test_exit_when_disappears_with_door_open():
     assert [(e.direction, e.number) for e in events] == [("out", 1)]
 
 
+def test_lost_near_open_door_without_reaching_it_is_not_exit():
+    """剛進來的人往室內走，在門附近跟丟時還在室內。"""
+    c = EntranceCounter(ENTRANCE)
+    c.update([at(1, 600, 500)], [], SIZE, 0, door_open=True)
+    c.update([at(1, 600, 500)], [], SIZE, 1, door_open=True)
+    assert c.update([], [Disappeared(1, (600, 500), 1)], SIZE, 12) == []
+    assert c.count_out == 0
+
+
 def test_walking_past_closed_door_is_ignored():
     """關著門時在門邊出現或消失（例如走過門前的室內地板）都不計數。"""
     c = EntranceCounter(ENTRANCE)
@@ -101,6 +110,16 @@ def test_door_sensor_open_close_and_person_masked():
     who = person(upright(), track_id=1, number=1, box=(700, 240, 810, 650))
     assert s.update(blocked, [who], poly, 3) is False
     assert s.update(blocked, [], poly, 4) is False  # 漏偵測一張仍記得人框
+
+
+def test_person_without_number_does_not_look_like_open_door():
+    """走太快時追蹤器還沒給編號，仍要扣掉偵測到的人框。"""
+    wall = np.full((1000, 1000, 3), 200, np.uint8)
+    for x in range(720, 800, 20):
+        cv2.rectangle(wall, (x, 250), (x + 8, 640), (0, 0, 0), -1)
+    poly = [tuple(p) for p in ENTRANCE]
+    assert DoorSensor().update(wall, [], poly, 0) is True
+    assert DoorSensor().update(wall, [], poly, 0, [(700, 240, 810, 650)]) is False
 
 
 def _room(wall: int, floor: int = 90) -> np.ndarray:

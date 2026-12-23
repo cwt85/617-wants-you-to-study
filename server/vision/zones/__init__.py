@@ -2,7 +2,7 @@
 
 流程：
 - 進場：門開著（或剛關上）時，有人在門邊出現。
-- 離場：有人在門邊消失（追蹤跟丟超過容忍時間），且當時門開著。
+- 離場：有人在碰到入口區的位置消失（追蹤跟丟超過容忍時間），且當時門開著。
 - 進場後 3~4 秒內持續緩衝該人員畫面，計算銳利度（Laplacian 方差）。
 - 等 window_after 秒檢查刷卡紀錄（檔案模擬或門禁 HTTP API）：
   - 有刷卡 → 丟棄緩衝畫面。
@@ -60,7 +60,7 @@ class DoorSensor:
     - 銳利邊緣：門框、窗與把手的邊緣很銳利；照在牆上的陽光邊緣柔和，不會超過門檻。
     - 突然過曝：門外強光照進來，整片牆變成全白。
     - 偏暗：牆面原本比畫面其他地方亮，被深色門板蓋住後反而較暗。
-    人會遮住牆面，所以先扣掉人框。
+    人會遮住牆面，所以先扣掉人框，包含追蹤器還沒給編號的人。
     """
 
     SHARP_LEVEL = 20.0        # 梯度超過這個值算銳利邊緣（灰階）
@@ -101,13 +101,14 @@ class DoorSensor:
         self._roi = (0, 0, 0, 0) if len(xs) == 0 else (
             max(0, int(xs.min()) - 1), max(0, int(ys.min()) - 1), int(xs.max()) + 2, int(ys.max()) + 2)
 
-    def update(self, image: np.ndarray, people: list[Person], polygon: list[tuple[float, float]], now: float) -> bool:
+    def update(self, image: np.ndarray, people: list[Person], polygon: list[tuple[float, float]], now: float,
+               extra_boxes: list[tuple[float, float, float, float]] | None = None) -> bool:
         ih, iw = image.shape[:2]
         w = min(self.WIDTH, iw)
         h = max(1, round(ih * w / iw))
         self._prepare(polygon, w, h)
-        for p in people:
-            self._boxes.append((now, p.xyxy))
+        for box in [*(p.xyxy for p in people), *(extra_boxes or [])]:
+            self._boxes.append((now, box))
         while self._boxes and now - self._boxes[0][0] > self.BOX_MEMORY_SECONDS:
             self._boxes.popleft()
         x1, y1, x2, y2 = self._roi
@@ -156,6 +157,7 @@ class EntranceCounter:
     """
 
     NEAR_RATIO = 0.12           # 人框與入口區的水平距離在畫面寬度的此比例內 = 門邊
+    EXIT_NEAR_RATIO = 0.0       # 離場要求最後的人框碰到入口區；只是在門附近跟丟的人多半還在室內
     ENTER_AFTER_OPEN = 4.0      # 門開著或剛關上幾秒內出現，算進場
     EXIT_BEFORE_OPEN = 4.0      # 最後一次看到人之後幾秒內門開著，算離場
     EXIT_AFTER_OPEN = 1.0       # 門剛關上幾秒內消失，仍算離場
@@ -177,14 +179,15 @@ class EntranceCounter:
     def enabled(self) -> bool:
         return bool(self.polygon)
 
-    def near_door(self, box: tuple[float, float, float, float], size: tuple[int, int]) -> bool:
+    def near_door(self, box: tuple[float, float, float, float], size: tuple[int, int],
+                  ratio: float = NEAR_RATIO) -> bool:
         if not self.enabled:
             return False
         w, h = size
         xs = [x * w for x, _ in self.polygon]
         ys = [y * h for _, y in self.polygon]
         gap = max(min(xs) - box[2], box[0] - max(xs), 0)
-        return gap <= self.NEAR_RATIO * w and box[3] >= min(ys) and box[1] <= max(ys)
+        return gap <= ratio * w and box[3] >= min(ys) and box[1] <= max(ys)
 
     def _door_opened_between(self, start: float, end: float) -> bool:
         return any(start <= t <= end for t in self._door_open_at)
@@ -215,7 +218,7 @@ class EntranceCounter:
 
         for g in gone:
             st = self._states.pop(g.number, None)
-            if st is None or st.hits < self.MIN_HITS or not self.near_door(st.box, size):
+            if st is None or st.hits < self.MIN_HITS or not self.near_door(st.box, size, self.EXIT_NEAR_RATIO):
                 continue
             if self._door_opened_between(g.last_seen - self.EXIT_AFTER_OPEN, g.last_seen + self.EXIT_BEFORE_OPEN):
                 events.append(ZoneEvent("out", g.number, g.last_seen))

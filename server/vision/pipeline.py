@@ -402,6 +402,7 @@ class Pipeline:
 
         # 1) 偵測
         people = self.detector.detect_people(frame)
+        detected_boxes = getattr(self.detector, "detected_boxes", ())
         if people:
             self._last_person_ts = now
         if self._frame_count % self.object_every_n == 0:
@@ -448,7 +449,7 @@ class Pipeline:
             for p in people:
                 p.behaviors = {}
             annotated = self.render(frame.image, people, now=now, schedule_reason=schedule_reason)
-            self._handle_zones(people, gone, (w, h), now, frame.image, by_number)
+            self._handle_zones(people, gone, (w, h), now, frame.image, by_number, detected_boxes)
             gone_nums = {g.number for g in gone}
             self.features.forget(gone_nums)
             self.faces.forget(gone_nums)
@@ -541,7 +542,7 @@ class Pipeline:
         self._refresh_ongoing(now)
 
         # 6) 進出計數與闖空門（用原始清晰畫面收集雙截圖）
-        self._handle_zones(people, gone, (w, h), now, frame.image, by_number)
+        self._handle_zones(people, gone, (w, h), now, frame.image, by_number, detected_boxes)
         gone_nums = {g.number for g in gone}
         self.features.forget(gone_nums)
         self.faces.forget(gone_nums)
@@ -690,14 +691,15 @@ class Pipeline:
         """某個編號認出是誰：今天這個編號已經寫進資料庫的事件補上名字。"""
         self.store.link_face(number, self._midnight(), face_id, name or f"P{face_id:03d}")
 
-    def _handle_zones(self, people, gone, size, now, raw_image, by_number) -> None:
+    def _handle_zones(self, people, gone, size, now, raw_image, by_number, extra_boxes=()) -> None:
         # 持續為還在緩衝窗內的進場事件收集清晰候選圖
         self._entry_frames.observe(now, raw_image, by_number)
 
         names = {p.number: (p.name, p.face_id) for p in people}
         for g in gone:
             names.setdefault(g.number, self.faces.name_of(g.number)[::-1])
-        door_open = self.counter.enabled and self.door_sensor.update(raw_image, people, self.counter.polygon, now)
+        door_open = self.counter.enabled and self.door_sensor.update(
+            raw_image, people, self.counter.polygon, now, extra_boxes)
         passage_events: list[PassageEvent] = []
         if any(self.counter.near_door(p.xyxy, size) for p in people):
             self._near_door_ts = now

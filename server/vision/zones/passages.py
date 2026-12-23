@@ -55,6 +55,7 @@ class PassageRecorder:
     MAX_SHOTS = 40             # 單筆暫存上限，超過就隔張捨棄並拉長間隔
     KEEP_SHOTS = 6             # 結案時挑幾張存檔
     MERGE_SECONDS = 3.0        # 關門後幾秒內又偵測到開門，視為同一次
+    ABSORB_SECONDS = 5.0       # 沒有人進出的紀錄，關門後幾秒內又開門就併入下一筆
     MIN_OPEN_SECONDS = 0.6     # 開門時間更短且沒有人進出，視為誤判
     MAX_OPEN_SECONDS = 300.0
     MAX_GAP_SECONDS = 30.0     # 畫面中斷超過此秒數，中斷前後視為不同次
@@ -77,7 +78,7 @@ class PassageRecorder:
                 min(reversed(self._active), key=lambda p: p.distance(e.timestamp)).events.append(e)
         done = [p for p in self._active if p.closed_at is not None and now - p.closed_at >= self.settle_seconds]
         self._active = [p for p in self._active if p not in done]
-        return [p for p in done if self._worth_keeping(p)]
+        return [p for p in done if self._worth_keeping(p) and not self._absorb(p)]
 
     def flag(self, now: float) -> None:
         """門邊有人時畫面看不見了：沒有正在進行的開門紀錄就補一筆，交由人工確認。"""
@@ -96,6 +97,19 @@ class PassageRecorder:
                 p.closed_at = p.last_open
         self._recent.clear()
         return [p for p in done if self._worth_keeping(p)]
+
+    def _absorb(self, p: Passage) -> bool:
+        """開門途中被人擋住會切成兩筆；前一筆沒有人進出時，連同畫面併入下一筆。"""
+        if p.events or p.flagged:
+            return False
+        following = next((q for q in self._active
+                          if not q.continued and 0 <= q.opened_at - p.closed_at <= self.ABSORB_SECONDS), None)
+        if following is None:
+            return False
+        first = following.shots[0].timestamp if following.shots else float("inf")
+        following.shots = [s for s in p.shots if s.timestamp < first] + following.shots
+        following.opened_at = p.opened_at
+        return True
 
     def _worth_keeping(self, p: Passage) -> bool:
         return p.flagged or bool(p.events) or (not p.continued and p.last_open - p.opened_at >= self.MIN_OPEN_SECONDS)

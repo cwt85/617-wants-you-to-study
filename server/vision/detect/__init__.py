@@ -29,6 +29,7 @@ class Detector:
         self._objects = None
         self._gamepad = None
         self._gamepad_failed = False
+        self._detected_boxes: list[tuple[float, float, float, float]] = []
 
     # ---------- 模型延遲載入 ----------
     def _load_pose(self):
@@ -37,6 +38,8 @@ class Detector:
 
             log.info("載入姿態模型 %s", self.cfg["pose"])
             self._pose = YOLO(self.cfg["pose"])
+            # 比追蹤器先註冊，才拿得到還沒給編號的人框
+            self._pose.add_callback("on_predict_postprocess_end", self._keep_detected_boxes)
         return self._pose
 
     def _load_objects(self):
@@ -73,6 +76,15 @@ class Detector:
             "device": self.cfg.get("device", "cpu"),
             "verbose": False,
         }
+
+    def _keep_detected_boxes(self, predictor) -> None:
+        boxes = predictor.results[0].boxes
+        self._detected_boxes = [] if boxes is None else [tuple(b) for b in boxes.xyxy.cpu().tolist()]
+
+    @property
+    def detected_boxes(self) -> list[tuple[float, float, float, float]]:
+        """最近一張畫面偵測到的所有人框，包含走太快、追蹤器還沒給編號的人。"""
+        return self._detected_boxes
 
     def detect_people(self, frame: Frame) -> list[Person]:
         """姿態估計 + 追蹤。persist=True 讓追蹤器記得前一張的人，才能延續 track_id。"""
