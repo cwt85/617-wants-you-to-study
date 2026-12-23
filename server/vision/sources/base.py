@@ -34,6 +34,10 @@ class FrameSource(ABC):
     def read(self, timeout: float = 5.0) -> Frame | None:
         """取得下一張要分析的畫面；逾時或來源結束回傳 None。"""
 
+    def peek_newer(self, ts: float, timeout: float = 0.0) -> Frame | None:
+        """取得比 ts 更新的最新一張，不影響 read() 的進度；不支援或逾時回傳 None。"""
+        return None
+
     def stop(self) -> None:  # noqa: B027
         """釋放資源。"""
 
@@ -81,6 +85,11 @@ class LatestFrameSource(FrameSource):
 
     @abstractmethod
     def _grab_loop(self) -> None: ...
+
+    def peek_newer(self, ts: float, timeout: float = 0.0) -> Frame | None:
+        with self._cond:
+            self._cond.wait_for(lambda: not self._running or (self._latest and self._latest.timestamp > ts), timeout)
+            return self._latest if self._latest and self._latest.timestamp > ts else None
 
     def read(self, timeout: float = 5.0) -> Frame | None:
         # 1) 控制分析頻率：距離上一張不足 interval 就先等

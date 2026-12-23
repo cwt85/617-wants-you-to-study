@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import shutil
 import threading
+import time
 import urllib.request
 import zipfile
 from dataclasses import dataclass, field
@@ -330,6 +331,7 @@ MISMATCH_HITS = 2
 VERIFIED_SECONDS = 8.0      # 確認過的臉在這段時間內可用來開門
 MAX_UNSEEN_SECONDS = 1.0    # 中斷更久再出現，視為可能換了人
 MAX_STALL_SECONDS = 3.0     # 整個分析停頓超過此值（例如串流斷線），視為可能換了人
+CAPTURE_BUDGET_SECONDS = 0.1  # 每張畫面花在取臉部特徵的時間上限，輪不到的人下一張再看
 CROSSING_GRACE_SECONDS = 1.5  # 框持續重疊時，剛看到本人的臉，在這段時間內仍算確定
 OVERLAP_RATIO = 0.15        # 兩人的框重疊超過較小框的這個比例，視為可能交換編號
 
@@ -356,8 +358,13 @@ class FaceIdentifier:
         store: FaceStore | None,
         models_factory: Callable[[], FaceModels] | None = None,
         on_identified: Callable[[int, int, str], None] | None = None,
+        focus: Callable[[list[Person], float], set[int]] | None = None,
     ):
-        """on_identified(編號, person_id, 顯示名稱)：某個編號第一次認出是誰時呼叫（補事件紀錄用）。"""
+        """on_identified(編號, person_id, 顯示名稱)：某個編號第一次認出是誰時呼叫（補事件紀錄用）。
+
+        focus(人員, 時間)：正在比手勢的編號；這時只看還沒確認身分的那個人，其他人的臉延後。
+        """
+        self.focus = focus
         self.cfg = dict(cfg or {})
         self.store = store
         self._factory = models_factory
@@ -458,17 +465,23 @@ class FaceIdentifier:
                     p.uncertain = t.uncertain
                     if not t.uncertain:
                         used_pids.add(known)
+                p.face_verified = known is not None and now - t.confirmed_at <= VERIFIED_SECONDS
                 candidates.append((p, t, known))
             self._last_numbers = {p.number for p in people if p.number is not None}
+        focus = self.focus(people, now) if self.focus else set()
+        started = time.perf_counter()
 
         # 第二段：擷取本幀需嘗試辨識的臉；已知者視高門檻補樣本，未知者做防黑洞比對
         unknown_hits: list[tuple[Person, _Track, FaceHit]] = []
-        for p, t, known in candidates:
-            verified = known is not None and now - t.confirmed_at <= VERIFIED_SECONDS
-            p.face_verified = verified
-            wait = verify if verified else interval
-            if now - t.last_try < wait:
+        for p, t, known in sorted(candidates, key=lambda c: c[1].last_try):
+            if focus:
+                wait = 0.0 if p.number in focus and not p.face_verified else float("inf")
+            else:
+                wait = verify if p.face_verified else interval
+            if now - t.last_try < wait or wait == float("inf"):
                 continue
+            if time.perf_counter() - started > CAPTURE_BUDGET_SECONDS:
+                break
             t.last_try = now
             hit = self._capture(image, p)
             if hit is None:

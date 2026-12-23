@@ -620,3 +620,23 @@ def test_slow_analysis_does_not_make_people_uncertain(env):
         p, _ = two(ident, t, models, APART, (1, 2))
     p, _ = two(ident, 6, models, APART, (None, None))
     assert p.name == "P001" and not p.uncertain
+
+
+def test_faces_wait_while_someone_gestures(env):
+    """有人比手勢時，已確認的人和旁人都不取臉部特徵；還沒確認的本人每張都看。"""
+    _, _, models, ident, _ = env
+    two(ident, 0, models, APART, (1, 2)); two(ident, 0.5, models, APART, (1, 2))
+    seen = []
+    ident.focus = lambda people, now: {1}
+    ident._capture = lambda image, p: seen.append(p.number)
+
+    def watch():
+        return [person(upright(), track_id=n, number=n, box=b) for n, b in zip((1, 2), APART)]
+
+    for t in (3, 3.2):
+        ident.identify(IMAGE, watch(), t)
+    assert seen == []
+    ident._tracks[1].confirmed_at = float("-inf")
+    for t in (3.4, 3.6):
+        ident.identify(IMAGE, watch(), t)
+    assert seen == [1, 1]

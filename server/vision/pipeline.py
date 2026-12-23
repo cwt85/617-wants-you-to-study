@@ -37,7 +37,7 @@ from .detect import Detector
 from .events import EventStore
 from .faces import FaceIdentifier
 from .faces.store import FaceStore
-from .gesture import GestureRecognizer, GestureTrigger, draw_hand_skeletons, draw_pose_skeleton
+from .gesture import VOTE_CHECKS, GestureRecognizer, GestureTrigger, draw_hand_skeletons, draw_pose_skeleton
 from .health import HealthMonitor
 from .schedule import is_monitoring_time
 from .sources import FrameSource, create_source
@@ -54,6 +54,7 @@ MIN_COUNT_BRIGHTNESS = 14.0   # 低於此亮度，提亮後雜訊太多，無法
 BOOST_BRIGHTNESS = 100.0      # 暗光時把畫面提亮到這個平均亮度
 LIGHTS_OFF_SECONDS = 3.0      # 畫面變得太暗前幾秒內門邊有人，留一筆待確認的開門紀錄
 
+CONFIRM_WAIT_SECONDS = 0.3  # 確認中指時，最多等多久拿下一張畫面
 DB_REFRESH_SECONDS = 10  # 進行中事件每隔多久把持續秒數寫回資料庫
 
 # 標註顏色（BGR）
@@ -101,7 +102,8 @@ class Pipeline:
         )
         self.vlm = VlmDescriber(cfg.get("vlm"), Config.secret("VLM_API_KEY"))
         self.face_store = FaceStore(store, cfg.get("faces.max_samples", 30))
-        self.faces = FaceIdentifier(cfg.get("faces"), self.face_store, on_identified=self._on_face_identified)
+        self.faces = FaceIdentifier(cfg.get("faces"), self.face_store, on_identified=self._on_face_identified,
+                                    focus=lambda people, now: self.gesture.focus(people, now))
         self.gesture = GestureRecognizer(cfg.get("gesture"))
         self.counter = EntranceCounter(cfg.get("zones.entrance"))
         self.door_sensor = DoorSensor()
@@ -424,7 +426,8 @@ class Pipeline:
         if dark:
             self.gesture.reset()
         else:
-            for trigger in self.gesture.update(frame.image, people, now):
+            triggers = self.gesture.update(frame.image, people, now) or self._confirm_gesture(people, now)
+            for trigger in triggers:
                 self._open_by_gesture(trigger)
 
         # 2.8) 排程與休息時段：非監控時段／休息時段停用摸魚計時與 VLM，進出與闖空門維持 24 小時
@@ -693,6 +696,21 @@ class Pipeline:
     def _on_face_identified(self, number: int, face_id: int, name: str | None) -> None:
         """某個編號認出是誰：今天這個編號已經寫進資料庫的事件補上名字。"""
         self.store.link_face(number, self._midnight(), face_id, name or f"P{face_id:03d}")
+
+    def _confirm_gesture(self, people: list[Person], now: float) -> list[GestureTrigger]:
+        """剛認到第一次中指時，直接拿最新畫面再看手，不等下一輪完整分析。"""
+        person = self.gesture.awaiting_confirm(people, now)
+        if person is None or self.source is None:
+            return []
+        for _ in range(VOTE_CHECKS - 1):
+            newer = self.source.peek_newer(now, timeout=CONFIRM_WAIT_SECONDS)
+            if newer is None:
+                break
+            now = newer.timestamp
+            triggers = self.gesture.recheck(newer.image, person, people, now)
+            if triggers:
+                return triggers
+        return []
 
     def _open_by_gesture(self, trigger: GestureTrigger) -> None:
         """gesture.unlock_door 開啟時請門禁開門；只接受認出臉且已命名的人。"""

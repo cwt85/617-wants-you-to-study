@@ -334,3 +334,48 @@ def test_opencv_threads_restored_after_ultralytics():
     cv2.setNumThreads(0)
     _restore_opencv_threads()
     assert cv2.getNumThreads() >= min(2, os.cpu_count() or 1)
+
+
+def test_long_raised_arm_returns_to_normal_rate_and_focuses_one_person():
+    rec = GestureRecognizer({"interval_seconds": 0.35}, models_factory=lambda: _FakeHandModels(None))
+    img = np.full((480, 640, 3), 120, np.uint8)
+    p, other = _named(raised=True), _named()
+    other.number = 2
+    rec.update(img, [p, other], 100.0)
+    assert rec.focus([p, other], 100.0) == {1}
+    assert 2 not in rec._votes                        # 有人舉手時先只看他
+    assert rec.focus([p, other], 103.5) == set()      # 一直舉著（例如托腮）就恢復一般頻率
+    assert rec.focus([_named()], 104.0) == set()
+    assert rec.focus([_named(raised=True)], 104.2) == {1}
+
+
+def test_first_hit_is_confirmed_on_newest_frame(tmp_path):
+    """認到第一次後直接拿最新畫面確認，同一輪就觸發；同一張畫面不重複計次。"""
+    cfg = Config(tmp_path / "cfg.yaml")
+    cfg.update({"faces": {"enabled": False}, "gesture": {"unlock_door": False}})
+
+    class Detector:
+        def detect_people(self, frame):
+            return [_named(raised=True)]
+
+        def detect_objects(self, frame):
+            return []
+
+    class Source:
+        ahead = 0.2
+
+        def peek_newer(self, ts, timeout=0.0):
+            return Frame(image=img, timestamp=ts + self.ahead) if self.ahead else None
+
+    img = np.full((480, 640, 3), 120, np.uint8)
+    pipe = Pipeline(cfg, EventStore(tmp_path / "data"), detector=Detector())
+    pipe.gesture = GestureRecognizer(cfg.get("gesture"), models_factory=lambda: _FakeHandModels(_make_hand(middle_up=True)))
+    pipe.source = Source()
+    pipe.process(Frame(image=img, timestamp=1_800_000_000.0))
+    assert len(pipe.gesture.door_open_state(1_800_000_000.3)["recent"]) == 1
+
+    pipe.gesture = GestureRecognizer(cfg.get("gesture"), models_factory=lambda: _FakeHandModels(_make_hand(middle_up=True)))
+    pipe.source.ahead = 0
+    pipe.process(Frame(image=img, timestamp=1_800_000_100.0))
+    pipe.process(Frame(image=img, timestamp=1_800_000_100.0))
+    assert pipe.gesture.door_open_state(1_800_000_100.0)["recent"] == []

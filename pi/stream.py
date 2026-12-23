@@ -227,6 +227,7 @@ def main() -> None:
         command = [
             "rpicam-vid", "-t", "0", "-n",          # 不限時間、不開預覽視窗
             "--codec", "mjpeg", "-o", "-",          # MJPEG 寫到 stdout
+            "--flush",                              # 每張立刻送出，否則結尾會留在緩衝區等下一張
             "--width", str(args.width), "--height", str(args.height),
             "--framerate", str(args.fps), "-q", str(args.quality),
         ]

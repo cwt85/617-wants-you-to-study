@@ -14,6 +14,7 @@ import time
 import cv2
 import numpy as np
 import requests
+from urllib3.exceptions import HTTPError
 
 from .base import LatestFrameSource
 from ..types import Frame
@@ -84,6 +85,15 @@ class MjpegSource(LatestFrameSource):
             if time.time() >= deadline:
                 return None
 
+    def peek_newer(self, ts: float, timeout: float = 0.0) -> Frame | None:
+        with self._cond:
+            self._cond.wait_for(lambda: not self._running or self._latest_jpg_ts > ts, timeout)
+            if self._latest_jpg is None or self._latest_jpg_ts <= ts:
+                return None
+            jpg, jpg_ts = self._latest_jpg, self._latest_jpg_ts
+        image = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+        return None if image is None else Frame(image=image, timestamp=jpg_ts)
+
     def _grab_loop(self) -> None:
         while self._running:
             try:
@@ -92,7 +102,8 @@ class MjpegSource(LatestFrameSource):
                     self.connected = True
                     log.info("已連上串流")
                     buffer = bytearray()
-                    for chunk in resp.iter_content(chunk_size=16384):
+                    # read1 有多少拿多少；iter_content 會等湊滿一塊，每張的結尾要等下一張才拿得到
+                    while chunk := resp.raw.read1(65536):
                         if not self._running:
                             return
                         buffer.extend(chunk)
@@ -101,7 +112,7 @@ class MjpegSource(LatestFrameSource):
                             self._publish_jpg(frames[-1])
                         if len(buffer) > MAX_BUFFER:
                             buffer.clear()
-            except requests.RequestException as exc:
+            except (requests.RequestException, HTTPError, OSError) as exc:
                 log.warning("串流連線失敗：%s", exc)
             self.connected = False
             if self._running:

@@ -6,7 +6,8 @@
 3. `handpose_estimation_mediapipe_2023feb.onnx` 推估 21 個手部骨架關鍵點（轉換回原圖座標）。
 4. 以「手腕為原點」的幾何規則判斷是否比出中指（中指伸直且食指／無名指／小指彎曲），具備旋轉不變性。
 5. 僅當觸發者已辨識人臉且「已輸入自訂姓名」（非未命名代號 P001），最近 VOTE_CHECKS 次檢查有 VOTE_HITS 次認到才觸發開門狀態。
-6. 平時每 interval_seconds 檢查一次；已命名的人舉起前臂時，每張畫面都檢查。
+6. 平時每 interval_seconds 檢查一次；已命名的人舉起前臂時，每張畫面都檢查且只看他。
+7. 認到第一次後，pipeline 直接拿最新畫面呼叫 recheck 確認，不必等下一輪完整分析。
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ VOTE_CHECKS = 3             # 看最近幾次手部檢查
 VOTE_HITS = 2               # 其中幾次認到中指就觸發，容許漏認一次
 VOTE_TTL_SECONDS = 2.0      # 更早的檢查結果不算
 RAISED_FOREARM_RATIO = 0.4  # 手腕比手肘高出前臂長度的這個比例，視為舉手
+FOCUS_SECONDS = 3.0         # 舉手後優先處理多久；托腮等長時間舉手恢復一般頻率
 
 MODEL_URLS = {
     "palm": "https://github.com/opencv/opencv_zoo/raw/main/models/palm_detection_mediapipe/palm_detection_mediapipe_2023feb.onnx",
@@ -472,6 +474,7 @@ class GestureRecognizer:
         self._votes: dict[int, list[tuple[float, bool]]] = {}  # 編號 → 最近幾次檢查 (時間, 是否中指)
         self._first_seen: dict[int, float] = {}
         self._wait_logged: set[int] = set()
+        self._raised_since: dict[int, float] = {}
         self._last_trigger_at: float = float("-inf")
         self._door_open_until: float = float("-inf")
         self._door_open_by: str | None = None
@@ -524,12 +527,32 @@ class GestureRecognizer:
             return []
 
         interval = float(self.cfg.get("interval_seconds", 0.35))
-        if now - self._last_infer >= interval:
+        focus = self.focus(people, now)
+        if focus:
+            targets = [p for p in people if p.number in focus]
+        elif now - self._last_infer >= interval:
             self._last_infer = now
             targets = people
         else:
-            targets = [p for p in people if self._needs_every_frame(p)]
-        checked = self._checkable(targets)
+            targets = []
+        return self._check(image, targets, people, now)
+
+    def recheck(self, image: np.ndarray, p: Person, people: list[Person], now: float) -> list[GestureTrigger]:
+        """用較新的畫面、同一個手部位置再看一次。"""
+        return self._check(image, [p], people, now)
+
+    def awaiting_confirm(self, people: list[Person], now: float) -> Person | None:
+        """身分已確認、剛認到第一次中指的人。"""
+        if now - self._last_trigger_at < self._cooldown:
+            return None
+        for p in people:
+            votes = self._votes.get(p.number, [])
+            if votes and votes[-1] == (now, True) and sum(ok for _, ok in votes) < VOTE_HITS and self._eligible(p):
+                return p
+        return None
+
+    def _check(self, image: np.ndarray, targets: list[Person], people: list[Person], now: float) -> list[GestureTrigger]:
+        checked = [p for p in self._checkable(targets) if not self._votes.get(p.number) or self._votes[p.number][-1][0] < now]
         if checked:
             numbers = {p.number for p in checked}
             fresh = self._detect_all(image, checked)
@@ -540,11 +563,25 @@ class GestureRecognizer:
 
         return self._evaluate_triggers(people, now, {p.number for p in checked})
 
-    def _needs_every_frame(self, p: Person) -> bool:
-        """已命名的人舉起前臂，或剛認到中指還在確認。"""
-        if bool(self.cfg.get("require_named_face", True)) and not p.named:
-            return False
-        return p.number in self._first_seen or forearm_raised(p, float(self.cfg.get("min_wrist_conf", 0.25)))
+    @property
+    def _cooldown(self) -> float:
+        return max(1.0, float(self.cfg.get("cooldown_seconds", 8.0)))
+
+    def _eligible(self, p: Person) -> bool:
+        return not bool(self.cfg.get("require_named_face", True)) or bool(p.named and p.name and p.face_verified)
+
+    def focus(self, people: list[Person], now: float) -> set[int]:
+        """要優先處理的編號：已命名的人剛舉起前臂，或剛認到中指還在確認。"""
+        min_conf = float(self.cfg.get("min_wrist_conf", 0.25))
+        require_named = bool(self.cfg.get("require_named_face", True))
+        raised = {p.number for p in people if p.number is not None and (p.named or not require_named)
+                  and forearm_raised(p, min_conf)}
+        self._raised_since = {n: self._raised_since.get(n, now) for n in raised}
+        if not self.enabled or now - self._last_trigger_at < self._cooldown:
+            return set()
+        present = {p.number for p in people if p.named or not require_named}
+        starts = [*self._raised_since.items(), *((n, ts) for n, ts in self._first_seen.items() if n in present)]
+        return {n for n, ts in starts if now - ts <= FOCUS_SECONDS}
 
     def _checkable(self, people: list[Person]) -> list[Person]:
         skip_unnamed = bool(self.cfg.get("require_named_face", True)) and not self.show_skeleton
@@ -591,7 +628,7 @@ class GestureRecognizer:
         return detected
 
     def _evaluate_triggers(self, people: list[Person], now: float, checked: set[int]) -> list[GestureTrigger]:
-        cooldown = max(1.0, float(self.cfg.get("cooldown_seconds", 8.0)))
+        cooldown = self._cooldown
         display_sec = max(1.0, float(self.cfg.get("display_seconds", 6.0)))
         require_named = bool(self.cfg.get("require_named_face", True))
 
