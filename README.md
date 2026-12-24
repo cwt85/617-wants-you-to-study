@@ -13,7 +13,7 @@ LSA 期末專案：MOLi 實驗室攝影機行為偵測系統。
 - **樹莓派端**只負責輸出鏡頭串流（無人觀看時自動閒置），不做任何分析，也不改動現場門禁主機。
 - **伺服器端**做所有分析，每秒約 5 張（畫面沒人也沒動靜時自動降到約 1 張，一有動靜立刻恢復）：
   1. YOLO26-pose 偵測人與骨架，ByteTrack 追蹤，給每人當日流水號（`#1`、`#2`…）。
-  2. YuNet + SFace 收集清晰正面臉，自動歸成跨日的人員代號（`P001`…），可在網頁取名、合併。
+  2. YuNet + ArcFace 收集清晰正面臉，自動歸成跨日的人員代號（`P001`…），可在網頁取名、合併。
   3. 畫面有人時，背景把標註編號的畫面送給多模態模型，判斷每人屬於白名單（讀書／用電腦、走動、看不清楚）或其他行為；其他行為累計到 `B0`，姿勢大幅改變時立刻停止計時並重新確認。
   4. 累計超過門檻送第一階段警報，同一人在冷卻時間內再犯會接續累計（只算真正在摸魚的秒數），滿第二階段門檻再升級提醒。
   5. 入口區多邊形統計進場、離場與場域人數；進場時間窗內沒有刷卡紀錄，就挑 2 張最清晰的截圖發闖空門警報，未刷卡離場則列入開門紀錄待確認；門禁查詢失敗時會暫緩判定，避免誤報。
@@ -51,7 +51,7 @@ server/          伺服器端
 |---|---|
 | 樹莓派端 | Raspberry Pi 3B + ov5647 鏡頭、`rpicam-vid`、Python 標準庫 HTTP 伺服器、systemd |
 | 偵測與追蹤 | Ultralytics YOLO26-pose（`yolo26n-pose.pt`）、ByteTrack；選配 YOLO26 物件偵測與 YOLOE 搖桿偵測 |
-| 人臉 | OpenCV YuNet（偵測）、SFace（特徵比對） |
+| 人臉 | OpenCV YuNet（偵測）、ArcFace（特徵比對） |
 | 行為判斷 | 實驗室自架多模態模型（OpenAI 相容 `/v1/chat/completions`）＋本地骨架與姿勢變化規則 |
 | 後端 | Python 3.11、FastAPI、Uvicorn、SQLAlchemy + SQLite、PyYAML |
 | 前端 | React 19、TypeScript、Vite、Tailwind CSS v4 |
@@ -168,7 +168,7 @@ INFO:     Uvicorn running on http://127.0.0.1:8080 (Press CTRL+C to quit)
 - **人員**：自動歸人的結果，可以取名、刪除單張樣本、合併被拆成兩人的同一人。
 - **設定**：調門檻、冷卻與提醒間隔、畫入口區、換影像來源、設定警報排程與資料保留天數，存檔後立即生效。
 
-第一次啟動會先下載模型：姿態模型 `yolo26n-pose.pt`，以及人臉用的 YuNet、SFace（存在 `server/models/`），畫面要等下載完才會出現。在設定裡打開 `models.objects` 或 `models.gamepad` 時，才會另外下載 `yolo26n.pt`、`yoloe-26s-seg.pt` 與 YOLOE 的文字編碼器（約 240 MB）。這些檔案都已被 `.gitignore` 擋掉，之後啟動就不用再下載。
+第一次啟動會先下載模型：姿態模型 `yolo26n-pose.pt`，以及人臉用的 YuNet、ArcFace（存在 `server/models/`），畫面要等下載完才會出現。在設定裡打開 `models.objects` 或 `models.gamepad` 時，才會另外下載 `yolo26n.pt`、`yoloe-26s-seg.pt` 與 YOLOE 的文字編碼器（約 240 MB）。這些檔案都已被 `.gitignore` 擋掉，之後啟動就不用再下載。
 
 停止：在終端機按 `Ctrl+C`。
 
